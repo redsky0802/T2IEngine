@@ -42,26 +42,30 @@ def inject_real_rope_patch(pipe: ZImagePipeline) -> None:
 
     # 1. 局部延迟导入，避免在模块加载阶段触发 diffusers 初始化
     from diffusers.models.attention_dispatch import dispatch_attention_fn
-    from diffusers.models.transformers.transformer_z_image import RopeEmbedder
+
+    precompute_device = os.environ.get("ROPE_PRECOMPUTE_DEVICE", "cpu")
+    if precompute_device not in ("cpu", "cuda"):
+        raise ValueError(
+            f"ROPE_PRECOMPUTE_DEVICE 应为 cpu 或 cuda，实际为 {precompute_device!r}"
+        )
 
     # 2. 闭包内定义实数算子
     def precompute_freqs_cis_real(
         dim: list[int], end: list[int], theta: float = 256.0
     ) -> list[torch.Tensor]:
-        with torch.device("cpu"):
-            freqs_real: list[torch.Tensor] = []
-            for d, e in zip(dim, end):
-                freqs = 1.0 / (
-                    theta
-                    ** (torch.arange(0, d, 2, dtype=torch.float64, device="cpu") / d)
-                )
-                timestep = torch.arange(e, device=freqs.device, dtype=torch.float64)
-                freqs = torch.outer(timestep, freqs).float()
-                freqs_real_i = torch.stack(
-                    [torch.cos(freqs), torch.sin(freqs)], dim=-1
-                ).flatten(-2, -1)
-                freqs_real.append(freqs_real_i)
-            return freqs_real
+        freqs_real: list[torch.Tensor] = []
+        for d, e in zip(dim, end):
+            channels = torch.arange(
+                0, d, 2, dtype=torch.float64, device=precompute_device
+            )
+            freqs = 1.0 / (theta ** (channels / d))
+            timestep = torch.arange(e, device=freqs.device, dtype=torch.float64)
+            freqs = torch.outer(timestep, freqs).float()
+            freqs_real_i = torch.stack(
+                [torch.cos(freqs), torch.sin(freqs)], dim=-1
+            ).flatten(-2, -1)
+            freqs_real.append(freqs_real_i)
+        return freqs_real
 
     class RealZSingleStreamAttnProcessor:
         _attention_backend = None
@@ -133,12 +137,11 @@ def inject_real_rope_patch(pipe: ZImagePipeline) -> None:
 
             return output
 
-    # 3. 替换 RopeEmbedder 静态方法与 Attention Processor 实例
+    # 3. 仅替换当前管线的 RoPE 和 Attention Processor
     transformer = pipe.transformer
-    RopeEmbedder.precompute_freqs_cis = staticmethod(precompute_freqs_cis_real)  # type: ignore
-
-    if hasattr(transformer, "rope_embedder"):
-        transformer.rope_embedder.freqs_cis = None
+    rope = transformer.rope_embedder
+    rope.precompute_freqs_cis = precompute_freqs_cis_real
+    rope.freqs_cis = None
 
     patched_count: int = 0
     for _, module in transformer.named_modules():
@@ -268,6 +271,21 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
 
         return cpu_embeds_buffer
 
+    def _prepare_rope_cache(self, device: torch.device) -> None:
+        """在 Dynamo 捕获 Transformer 前，把完整的 RoPE 频率表放到推理设备。"""
+        rope = self.pipe.transformer.rope_embedder
+        tables = rope.freqs_cis
+        if tables is not None and tables[0].device == device:
+            return
+        if tables is None:
+            tables = rope.precompute_freqs_cis(
+                rope.axes_dims, rope.axes_lens, theta=rope.theta
+            )
+            logger.debug(
+                "RoPE 频率表已预计算 | 建表设备: %s | 推理设备: %s", tables[0].device, device
+            )
+        rope.freqs_cis = [table.to(device) for table in tables]
+
     def _warmup_pipeline(
         self,
         cpu_embeds_buffer: list[tuple[str, list[torch.Tensor]]],
@@ -283,6 +301,7 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
                     for t in cpu_embeds
                 ],
             )
+            self._prepare_rope_cache(cuda_embeds[0].device)
             _ = self.pipe(
                 prompt_embeds=cuda_embeds,
                 width=cfg.width,
