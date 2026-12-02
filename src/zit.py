@@ -15,7 +15,6 @@ import torch
 from base import BasePipeline
 from config import CompileMode, ModelType, OffloadStrategy, PipelineConfig
 from utils import (
-    detach_mmap_tensors,
     vacuum_memory,
     inject_complex_probe,
     resolve_attention_backend,
@@ -189,8 +188,6 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
                 low_cpu_mem_usage=True,
                 local_files_only=True,
             )
-            # detach_mmap_tensors(pipe)
-
             attn_backend: str = resolve_attention_backend()
             pipe.transformer.set_attention_backend(attn_backend)
 

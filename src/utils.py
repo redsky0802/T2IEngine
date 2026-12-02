@@ -38,18 +38,6 @@ def lock_glibc_allocator() -> None:
         pass
 
 
-def detach_mmap_tensors(pipe: DiffusionPipeline) -> None:
-    """将管线内所有模型组件的权重从 safetensors 的 file-backed mmap 内存页
-    剥离为标准匿名内存 (Anonymous RAM)，规避 Linux 6.18.57+ KFD userptr 死锁。
-    """
-    for module in pipe.components.values():
-        if isinstance(module, nn.Module):
-            for p in module.parameters():
-                p.data = p.data.clone()
-            for b in module.buffers():
-                b.data = b.data.clone()
-
-
 def vacuum_memory() -> None:
     """执行垃圾回收与显存缓存清理"""
     gc.collect()
