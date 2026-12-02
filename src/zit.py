@@ -9,7 +9,7 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -17,7 +17,6 @@ from base import BasePipeline
 from config import CompileMode, ModelType, OffloadStrategy, PipelineConfig
 from utils import (
     vacuum_memory,
-    inject_complex_probe,
     resolve_attention_backend,
     calculate_vae_batch_size,
     save_image_task,
@@ -34,125 +33,6 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 # 性能诊断分析接口 (默认关闭，开启方式: DEBUG_PROFILE=1 python main.py)
 ENABLE_PROFILING: bool = os.environ.get("DEBUG_PROFILE", "0") == "1"
-
-
-def inject_real_rope_patch(pipe: ZImagePipeline) -> None:
-    """将 Z-Image 管线的底层 RoPE 复数运算替换为纯实数运算，规避 torch.compile 图断裂"""
-    logger.debug("正在替换底层 RoPE 为纯实数运算...")
-
-    # 1. 局部延迟导入，避免在模块加载阶段触发 diffusers 初始化
-    from diffusers.models.attention_dispatch import dispatch_attention_fn
-
-    precompute_device = os.environ.get("ROPE_PRECOMPUTE_DEVICE", "cpu")
-    if precompute_device not in ("cpu", "cuda"):
-        raise ValueError(
-            f"ROPE_PRECOMPUTE_DEVICE 应为 cpu 或 cuda，实际为 {precompute_device!r}"
-        )
-
-    # 2. 闭包内定义实数算子
-    def precompute_freqs_cis_real(
-        dim: list[int], end: list[int], theta: float = 256.0
-    ) -> list[torch.Tensor]:
-        freqs_real: list[torch.Tensor] = []
-        for d, e in zip(dim, end):
-            channels = torch.arange(
-                0, d, 2, dtype=torch.float64, device=precompute_device
-            )
-            freqs = 1.0 / (theta ** (channels / d))
-            timestep = torch.arange(e, device=freqs.device, dtype=torch.float64)
-            freqs = torch.outer(timestep, freqs).float()
-            freqs_real_i = torch.stack(
-                [torch.cos(freqs), torch.sin(freqs)], dim=-1
-            ).flatten(-2, -1)
-            freqs_real.append(freqs_real_i)
-        return freqs_real
-
-    class RealZSingleStreamAttnProcessor:
-        _attention_backend = None
-        _parallel_config = None
-
-        def __call__(
-            self,
-            attn: Any,
-            hidden_states: torch.Tensor,
-            encoder_hidden_states: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            freqs_cis: torch.Tensor | None = None,
-        ) -> torch.Tensor:
-            query = attn.to_q(hidden_states)
-            key = attn.to_k(hidden_states)
-            value = attn.to_v(hidden_states)
-
-            query = query.unflatten(-1, (attn.heads, -1))
-            key = key.unflatten(-1, (attn.heads, -1))
-            value = value.unflatten(-1, (attn.heads, -1))
-
-            if attn.norm_q is not None:
-                query = attn.norm_q(query)
-            if attn.norm_k is not None:
-                key = attn.norm_k(key)
-
-            def apply_rotary_emb_real(
-                x_in: torch.Tensor, freqs_real: torch.Tensor
-            ) -> torch.Tensor:
-                with torch.amp.autocast("cuda", enabled=False):
-                    x = x_in.float().reshape(*x_in.shape[:-1], -1, 2)
-                    f = freqs_real.view(*freqs_real.shape[:-1], 1, -1, 2)
-
-                    x_r, x_i = x.unbind(-1)
-                    f_r, f_i = f.unbind(-1)
-
-                    out_r = x_r * f_r - x_i * f_i
-                    out_i = x_r * f_i + x_i * f_r
-
-                    x_out = torch.stack([out_r, out_i], dim=-1).flatten(3)
-                    return x_out.type_as(x_in)
-
-            if freqs_cis is not None:
-                query = apply_rotary_emb_real(query, freqs_cis)
-                key = apply_rotary_emb_real(key, freqs_cis)
-
-            dtype = query.dtype
-            query, key = query.to(dtype), key.to(dtype)
-
-            if attention_mask is not None and attention_mask.ndim == 2:
-                attention_mask = attention_mask[:, None, None, :]
-
-            hidden_states = dispatch_attention_fn(
-                query,
-                key,
-                value,
-                attn_mask=attention_mask,
-                dropout_p=0.0,
-                is_causal=False,
-                backend=self._attention_backend,
-                parallel_config=self._parallel_config,
-            )
-
-            hidden_states = hidden_states.flatten(2, 3).to(dtype)
-
-            output = attn.to_out[0](hidden_states)
-            if len(attn.to_out) > 1:
-                output = attn.to_out[1](output)
-
-            return output
-
-    # 3. 仅替换当前管线的 RoPE 和 Attention Processor
-    transformer = pipe.transformer
-    rope = transformer.rope_embedder
-    rope.precompute_freqs_cis = precompute_freqs_cis_real
-    rope.freqs_cis = None
-
-    patched_count: int = 0
-    for _, module in transformer.named_modules():
-        if (
-            hasattr(module, "processor")
-            and module.processor.__class__.__name__ == "ZSingleStreamAttnProcessor"
-        ):
-            module.processor = RealZSingleStreamAttnProcessor()
-            patched_count += 1
-
-    logger.debug(f"RoPE 实数算子替换完成，共更新 {patched_count} 个 Attention 节点")
 
 
 class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
@@ -195,9 +75,6 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
             )
             attn_backend: str = resolve_attention_backend()
             pipe.transformer.set_attention_backend(attn_backend)
-
-            # pipe.remove_hook = inject_complex_probe(pipe)
-            inject_real_rope_patch(pipe)
 
             # 拆开显式设置 512 黄金切块属性与关闭 Slicing
             pipe.vae.enable_tiling()
@@ -653,7 +530,6 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
 
         pipe.vae.to("cpu")
         del latents_buffer, save_futures
-        # pipe.remove_hook()
         vacuum_memory()
         logger.info(
             f"非对称卸载管线执行完毕，显存已清理 | 总耗时: {time.time() - t_start:.2f}s"

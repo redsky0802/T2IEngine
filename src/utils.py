@@ -8,16 +8,11 @@ import time
 from importlib.util import find_spec
 from pathlib import Path
 from PIL import Image
-from typing import TYPE_CHECKING, Any, Callable
 
 import psutil
 import torch
-import torch.nn as nn
 
 from config import PipelineConfig
-
-if TYPE_CHECKING:
-    from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 
 # 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
 logger: logging.Logger = logging.getLogger(__name__)
@@ -62,65 +57,6 @@ def vacuum_memory() -> None:
     else:
         logger.debug(f"内存回收完毕 | 进程 RAM: {ram_rss_mb:.0f} MB")
 
-
-def inject_complex_probe(pipe: DiffusionPipeline) -> Callable[[], None] | None:
-    """挂载前向传播 Hook，检测并记录流经 pipe.transformer 的复数张量 (complex64/complex128)"""
-    logger.info("正在为 transformer 挂载复数张量检测 Hook...")
-
-    transformer: nn.Module | None = getattr(pipe, "transformer", None)
-    if transformer is None:
-        logger.error("未找到 pipe.transformer 实例")
-        return None
-
-    hook_handles: list[Any] = []
-    captured_modules: set[str] = set()
-
-    def scan_tensor(t: Any, module_info: str, io_type: str) -> None:
-        """递归检查输入输出参数，定位复数张量"""
-        if isinstance(t, torch.Tensor) and t.dtype in (torch.complex64, torch.complex128):
-            if module_info not in captured_modules:
-                captured_modules.add(module_info)
-                logger.warning(
-                    f"检测到复数张量 | 模块: {module_info} | "
-                    f"位置: {io_type} | Shape: {tuple(t.shape)} | Dtype: {t.dtype}"
-                )
-        elif isinstance(t, (tuple, list)):
-            for item in t:
-                scan_tensor(item, module_info, io_type)
-        elif isinstance(t, dict):
-            for v in t.values():
-                scan_tensor(v, module_info, io_type)
-
-    def pre_hook(module: nn.Module, args: Any, kwargs: Any, module_name: str) -> None:
-        scan_tensor(args, module_name, "Input Args")
-        scan_tensor(kwargs, module_name, "Input Kwargs")
-
-    def post_hook(module: nn.Module, args: Any, output: Any, module_name: str) -> None:
-        scan_tensor(output, module_name, "Output Tensor")
-
-    # 遍历子模块并注册 Hook (要求 PyTorch >= 2.0 以支持 with_kwargs)
-    for name, module in transformer.named_modules():
-        mod_info: str = f"{name} ({module.__class__.__name__})"
-
-        h_pre = module.register_forward_pre_hook(
-            lambda m, a, kw, info=mod_info: pre_hook(m, a, kw, info),
-            with_kwargs=True,
-        )
-        h_post = module.register_forward_hook(
-            lambda m, a, o, info=mod_info: post_hook(m, a, o, info)
-        )
-        hook_handles.append(h_pre)
-        hook_handles.append(h_post)
-
-    logger.info(f"已在 {len(hook_handles) // 2} 个子模块上注册检测 Hook")
-
-    def remove_probe() -> None:
-        """移除已注册的所有 Hook"""
-        for h in hook_handles:
-            h.remove()
-        logger.debug("复数张量检测 Hook 已移除")
-
-    return remove_probe
 
 def resolve_attention_backend() -> str:
     """探测运行环境是否包含 flash_attn，若未安装则回退至 PyTorch 原生 _native_flash"""
