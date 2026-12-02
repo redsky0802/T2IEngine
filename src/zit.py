@@ -8,6 +8,7 @@ import pstats
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -173,6 +174,7 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
         print("=" * 55)
 
         self.strategy = strategy
+        self.compile_mode = compile_mode
         start_time: float = time.time()
 
         from diffusers.pipelines.z_image.pipeline_z_image import ZImagePipeline
@@ -649,16 +651,23 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
             logger.debug(f"初始配置已落盘: {dump_path}")
 
         try:
-            if self.strategy in (
-                OffloadStrategy.NONE,
-                OffloadStrategy.MODULE,
-                OffloadStrategy.SEQ,
-            ):
-                self._run_standard_pipeline(cfg)
-            elif self.strategy == OffloadStrategy.TEXT:
-                self._run_text_offload_pipeline(cfg)
-            elif self.strategy == OffloadStrategy.ASYM:
-                self._run_asym_offload_pipeline(cfg)
+            # torch.compile 在实际调用时追踪，预热和后续重编译都需要这个设置。
+            float_config = (
+                torch._dynamo.config.patch(specialize_float=True)
+                if self.compile_mode == CompileMode.DEFAULT
+                else nullcontext()
+            )
+            with float_config:
+                if self.strategy in (
+                    OffloadStrategy.NONE,
+                    OffloadStrategy.MODULE,
+                    OffloadStrategy.SEQ,
+                ):
+                    self._run_standard_pipeline(cfg)
+                elif self.strategy == OffloadStrategy.TEXT:
+                    self._run_text_offload_pipeline(cfg)
+                elif self.strategy == OffloadStrategy.ASYM:
+                    self._run_asym_offload_pipeline(cfg)
         finally:
             # 2. 出图后（或被中断时）：若已捕获到实际执行的种子，则回填更新配置文件
             if cfg._executed_seeds:
