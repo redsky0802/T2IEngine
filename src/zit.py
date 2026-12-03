@@ -148,20 +148,19 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
 
         return cpu_embeds_buffer
 
-    def _prepare_rope_cache(self, device: torch.device) -> None:
-        """在 Dynamo 捕获 Transformer 前，把完整的 RoPE 频率表放到推理设备。"""
+    def _prepare_rope_cache(self, inference_device: torch.device) -> None:
+        """首次预热时由 Diffusers 在 CPU 建表，并在推理设备上复用原版复数表。"""
         rope = self.pipe.transformer.rope_embedder
         tables = rope.freqs_cis
-        if tables is not None and tables[0].device == device:
-            return
         if tables is None:
             tables = rope.precompute_freqs_cis(
                 rope.axes_dims, rope.axes_lens, theta=rope.theta
             )
-            logger.debug(
-                "RoPE 频率表已预计算 | 建表设备: %s | 推理设备: %s", tables[0].device, device
-            )
-        rope.freqs_cis = [table.to(device) for table in tables]
+        elif tables[0].device == inference_device:
+            return
+
+        rope.freqs_cis = [table.to(inference_device) for table in tables]
+        logger.debug("RoPE 频率表已就绪 | 推理设备: %s", inference_device)
 
     def _warmup_pipeline(
         self,
