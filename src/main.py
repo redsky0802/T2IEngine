@@ -12,6 +12,7 @@ from config import (
     ModelType,
     OffloadStrategy,
     PipelineConfig,
+    VaeDecodeOptions,
     init_config,
     load_config,
     prompt_runtime_env,
@@ -29,6 +30,7 @@ def display_runtime_status(
     model_type: ModelType,
     strategy: OffloadStrategy,
     compile_mode: CompileMode,
+    vae_options: VaeDecodeOptions,
 ) -> None:
     """展示系统当前运行模式与基础环境配置"""
     print("=" * 55)
@@ -42,6 +44,9 @@ def display_runtime_status(
     print(f" 模型类型 : {model_type.upper()}")
     print(f" 卸载策略 : {strategy.upper()}")
     print(f" 编译档位 : {compile_mode.upper()}")
+    print(f" VAE 分片 : {'开启' if vae_options.tiling else '关闭'}")
+    if strategy == OffloadStrategy.ASYM:
+        print(f" VAE 批量 : {'自动' if vae_options.parallel else '单张'}")
     print("=" * 55 + "\n")
 
 
@@ -103,7 +108,7 @@ def main() -> None:
     # 预加载 Pillow 核心插件，杜绝后台多线程并发保存时的插件导入竞争
     Image.preinit()
 
-    init_ok, is_interactive, strategy, compile_mode, cfg_name, cfg = init_config()
+    init_ok, is_interactive, strategy, compile_mode, vae_options, cfg_name, cfg = init_config()
     if not init_ok or cfg is None:
         sys.exit(1)
 
@@ -113,7 +118,7 @@ def main() -> None:
     if not is_interactive:
         # ---------------- CLI 批处理模式 ----------------
         display_runtime_status(
-            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode
+            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
         )
 
         if not cfg.prepare_outdir():
@@ -123,13 +128,13 @@ def main() -> None:
             pipe = BasePipeline.create(cfg.model_type)
             pipe.init_pipeline(cfg.model_id, strategy, compile_mode)
 
-        pipe.dispatch_pipeline(cfg)
+        pipe.dispatch_pipeline(cfg, vae_options)
         logger.info("批处理任务完成，系统安全退出")
         sys.exit(0)
     else:
         # ---------------- 交互式推理终端 ----------------
         display_runtime_status(
-            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode
+            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
         )
 
         cur_cfg_name: str = cfg_name
@@ -153,8 +158,8 @@ def main() -> None:
 
                 # --- 分支 0: 环境设置模式 ---
                 if user_choice.lower() == "e":
-                    strategy, compile_mode = prompt_runtime_env(
-                        cfg, strategy, compile_mode
+                    strategy, compile_mode, vae_options = prompt_runtime_env(
+                        cfg, strategy, compile_mode, vae_options
                     )
                     # 更新后刷新状态 UI，返回主循环等待派发
                     display_runtime_status(
@@ -163,6 +168,7 @@ def main() -> None:
                         cfg.model_type,
                         strategy,
                         compile_mode,
+                        vae_options,
                     )
                     continue
 
@@ -185,7 +191,7 @@ def main() -> None:
                         pipe, current_state, target_state
                     )
 
-                    pipe.dispatch_pipeline(cfg)
+                    pipe.dispatch_pipeline(cfg, vae_options)
 
                 # --- 分支 2: 配置文件复用模式 ---
                 else:
@@ -212,7 +218,7 @@ def main() -> None:
                         pipe, current_state, target_state
                     )
 
-                    pipe.dispatch_pipeline(cfg)
+                    pipe.dispatch_pipeline(cfg, vae_options)
 
             except EOFError:
                 # 响应 Unix 终端原生的 Ctrl-D 终止符

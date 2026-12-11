@@ -17,6 +17,9 @@ from config import PipelineConfig
 # 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
 logger: logging.Logger = logging.getLogger(__name__)
 
+# 上次 DEBUG 采样时各设备的累计分配重试数和 OOM 数
+_last_allocator_counts: dict[int, tuple[int, int]] = {}
+
 
 def lock_glibc_allocator() -> None:
     """在初始化阶段锁死 glibc ptmalloc 的动态阈值，强制 >128KB 的张量直接走 mmap/munmap"""
@@ -41,21 +44,36 @@ def vacuum_memory() -> None:
         torch.cuda.synchronize()
     gc.collect()
 
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+
     # 读取当前主进程的常驻内存 (RSS)
     process = psutil.Process(os.getpid())
-    ram_rss_mb: float = process.memory_info().rss / (1024**2)
+    mib = 1024**2
+    ram_rss_mib = process.memory_info().rss / mib
 
     if torch.cuda.is_available():
-        # memory_allocated: 当前张量实际占用的 VRAM
-        # memory_reserved: PyTorch 缓存分配器向 GPU 申请的总 VRAM
-        vram_allocated_mb: float = torch.cuda.memory_allocated() / (1024**2)
-        vram_reserved_mb: float = torch.cuda.memory_reserved() / (1024**2)
+        device = torch.cuda.current_device()
+        stats = torch.cuda.memory_stats(device)
         logger.debug(
-            f"显存回收完毕 | 进程 RAM: {ram_rss_mb:.0f} MB | "
-            f"VRAM 占用: {vram_allocated_mb:.0f} MB (分配器预留: {vram_reserved_mb:.0f} MB)"
+            "显存回收完毕 | 进程 RAM: %.0f MiB | VRAM 占用: %.0f MiB (分配器预留: %.0f MiB)",
+            ram_rss_mib,
+            stats["allocated_bytes.all.current"] / mib,
+            stats["reserved_bytes.all.current"] / mib,
         )
+        retries, ooms = stats["num_alloc_retries"], stats["num_ooms"]
+        prev_retries, prev_ooms = _last_allocator_counts.get(device, (0, 0))
+        logger.debug(
+            "区间峰值 | 占用 %.0f MiB | 预留 %.0f MiB | 重试 %d | OOM %d",
+            stats["allocated_bytes.all.peak"] / mib,
+            stats["reserved_bytes.all.peak"] / mib,
+            retries - prev_retries,
+            ooms - prev_ooms,
+        )
+        _last_allocator_counts[device] = (retries, ooms)
+        torch.cuda.reset_peak_memory_stats(device)
     else:
-        logger.debug(f"内存回收完毕 | 进程 RAM: {ram_rss_mb:.0f} MB")
+        logger.debug("内存回收完毕 | 进程 RAM: %.0f MiB", ram_rss_mib)
 
 
 def resolve_attention_backend() -> str:
@@ -68,49 +86,34 @@ def resolve_attention_backend() -> str:
 
 def calculate_vae_batch_size(
     num_samples: int,
-    unit_cost_gb: float = 1.25,
-    max_cap: int = 8,
+    latent_height: int,
+    latent_width: int,
+    dtype: torch.dtype,
+    *,
+    tile_latent_size: int | None = None,
 ) -> int:
-    """根据运行时环境划定系统保留显存，基于 512-Tiling 单图 ~1.25GB 成本计算最优 Batch Size。
-
-    :param num_samples: 待解码的潜变量总数量 (len(latents_buffer))
-    :param unit_cost_gb: 512-Tiling 规格下单张图片分配器预留成本 (默认 1.25 GB)
-    :param max_cap: 批次上限 (防止批次过大导致 CPU 异步落盘队列积压内存)
-    :return: 规整到 2 的幂次的最优 batch_size (1, 2, 4, 8...)
-    """
+    """按 ComfyUI 的 8× AutoencoderKL 解码预算估算批量，分片时取最大实际 tile。"""
     if num_samples <= 1:
         return 1
 
-    # 1. 探测硬件总显存与当前驱动层空闲显存
-    free_bytes, total_bytes = torch.cuda.mem_get_info()
-    free_gb: float = free_bytes / (1024**3)
-    total_gb: float = total_bytes / (1024**3)
-
-    # 2. 划定系统保留 (Headroom Reserve)
-    # WSL2 环境必须防范 WDDM 换页挤压 DWM；原生 Linux 仅需覆盖极低桌面底噪
-    is_wsl: bool = os.path.exists("/dev/dxg")
-    system_reserve_gb: float = 3.5 if is_wsl else 1.5
-
-    # 3. 计入 PyTorch 缓存池内部已圈占但处于空闲的内存 (Pooled Free)
-    pooled_free_gb: float = (
-        torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    ) / (1024**3)
-
-    # 4. 计算业务实际可用的安全显存净值
-    usable_gb: float = max(
-        0.0, (free_gb + pooled_free_gb) - system_reserve_gb
+    if tile_latent_size is not None:
+        latent_height = min(latent_height, tile_latent_size)
+        latent_width = min(latent_width, tile_latent_size)
+    platform_ratio = 2.73 if torch.version.hip else 1.0
+    sample_bytes = (
+        2178 * latent_height * latent_width * 64 * dtype.itemsize * platform_ratio
     )
 
-    # 5. 计算理论批次大小：可用空间 // 单张成本 (1.25 GB)
-    raw_bs: int = int(usable_gb // unit_cost_gb)
-
-    # 6. 受上限与剩余样本数截断，并用位运算对齐到 2 的幂次 (1, 2, 4, 8...)
-    target_bs: int = min(raw_bs, max_cap, num_samples)
-    if target_bs <= 1:
-        return 1
-
-    # 取 <= target_bs 的最大 2 的幂次 (例: 7 -> 4, 4 -> 4, 3 -> 2)
-    return 1 << (target_bs.bit_length() - 1)
+    gib = 1024**3
+    free_bytes, _ = torch.cuda.mem_get_info()
+    pooled_free = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    reserve_gib = 3.5 if os.path.exists("/dev/dxg") else 1.5
+    usable_bytes = max(0, free_bytes + pooled_free - reserve_gib * gib)
+    logger.debug(
+        "VAE 解码预算 | 可用 %.2f GiB | 单张 %.2f GiB",
+        usable_bytes / gib, sample_bytes / gib,
+    )
+    return max(1, min(num_samples, 8, int(usable_bytes // sample_bytes)))
 
 
 def save_image_task(

@@ -4,7 +4,14 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
-from config import CompileMode, ModelType, OffloadStrategy, PipelineConfig
+from config import (
+    DEFAULT_VAE_OPTIONS,
+    CompileMode,
+    ModelType,
+    OffloadStrategy,
+    PipelineConfig,
+    VaeDecodeOptions,
+)
 
 # 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
 logger: logging.Logger = logging.getLogger(__name__)
@@ -46,6 +53,8 @@ class BasePipeline(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def dispatch_pipeline(self, cfg: PipelineConfig) -> None:
+    def dispatch_pipeline(
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+    ) -> None:
         """根据当前配置与卸载策略分发推理任务"""
         raise NotImplementedError

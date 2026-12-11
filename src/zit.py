@@ -14,7 +14,14 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 from base import BasePipeline
-from config import CompileMode, ModelType, OffloadStrategy, PipelineConfig
+from config import (
+    DEFAULT_VAE_OPTIONS,
+    CompileMode,
+    ModelType,
+    OffloadStrategy,
+    PipelineConfig,
+    VaeDecodeOptions,
+)
 from utils import (
     vacuum_memory,
     resolve_attention_backend,
@@ -76,8 +83,7 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
             attn_backend: str = resolve_attention_backend()
             pipe.transformer.set_attention_backend(attn_backend)
 
-            # 拆开显式设置 512 黄金切块属性与关闭 Slicing
-            pipe.vae.enable_tiling()
+            # 每次派发按运行参数切换 tiling。
             pipe.vae.disable_slicing()
             pipe.vae.tile_sample_min_size = 512
             pipe.vae.tile_latent_min_size = 64  # 512 // 8
@@ -353,7 +359,9 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
             f"文本卸载管线执行完毕，显存已清理 | 总耗时: {time.time() - t_start:.2f}s"
         )
 
-    def _run_asym_offload_pipeline(self, cfg: PipelineConfig) -> None:
+    def _run_asym_offload_pipeline(
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions
+    ) -> None:
         """执行非对称卸载推理: 按计算阶段动态加载/卸载模型组件，通过内存缓冲潜变量"""
         pipe = self.pipe
         logger.info("阶段一: 提取文本特征并隔离文本编码器")
@@ -498,8 +506,13 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
 
         # 取 (CPU逻辑核心数, total_samples) 的较小值
         io_workers: int = min(os.cpu_count() or 1, total_samples)
-        # 计算并行解码数（经验公式： 1.25GB / 图）
-        vae_batch_size: int = calculate_vae_batch_size(total_samples)
+        vae_batch_size = 1
+        if vae_options.parallel and total_samples > 1:
+            latent_height, latent_width = latents_buffer[0][2].shape[-2:]
+            vae_batch_size = calculate_vae_batch_size(
+                total_samples, latent_height, latent_width, pipe.vae.dtype,
+                tile_latent_size=pipe.vae.tile_latent_min_size if vae_options.tiling else None,
+            )
         logger.info(f"VAE解码并行度: batch_size = {vae_batch_size}")
 
         with ThreadPoolExecutor(max_workers=io_workers) as io_pool, torch.inference_mode():
@@ -534,10 +547,18 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
             f"非对称卸载管线执行完毕，显存已清理 | 总耗时: {time.time() - t_start:.2f}s"
         )
 
-    def dispatch_pipeline(self, cfg: PipelineConfig) -> None:
+    def dispatch_pipeline(
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+    ) -> None:
         """任务分发: 根据配置策略分发推理任务"""
         if not isinstance(cfg.prompts, dict) or not cfg.prompts:
             raise ValueError("prompts 参数必须为非空字典")
+
+        if vae_options.tiling:
+            self.pipe.vae.enable_tiling()
+        else:
+            self.pipe.vae.disable_tiling()
+        logger.debug("VAE 解码 | dtype=%s | tiling=%s", self.pipe.vae.dtype, vae_options.tiling)
 
         # 1. 出图前：写入展开后的初始配置，并重置内部种子收集器
         dump_path: Path | None = cfg.dump_toml(is_final=False)
@@ -561,7 +582,7 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
                 elif self.strategy == OffloadStrategy.TEXT:
                     self._run_text_offload_pipeline(cfg)
                 elif self.strategy == OffloadStrategy.ASYM:
-                    self._run_asym_offload_pipeline(cfg)
+                    self._run_asym_offload_pipeline(cfg, vae_options)
         finally:
             # 2. 出图后（或被中断时）：若已捕获到实际执行的种子，则回填更新配置文件
             if cfg._executed_seeds:

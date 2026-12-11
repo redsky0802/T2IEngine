@@ -41,6 +41,13 @@ class CompileMode(StrEnum):
     EXTREME = "extreme"  # 极速模式 (降低额外开销)
 
 
+@dataclass(frozen=True, slots=True)
+class VaeDecodeOptions:
+    parallel: bool = True
+    tiling: bool = False
+
+
+DEFAULT_VAE_OPTIONS = VaeDecodeOptions()
 DEFAULT_MODEL_TYPE: ModelType = ModelType.ZIT
 DEFAULT_OFFLOAD_STRATEGY: OffloadStrategy = OffloadStrategy.ASYM
 DEFAULT_COMPILE_MODE: CompileMode = CompileMode.DEFAULT
@@ -320,12 +327,24 @@ class PipelineConfig:
             return False
 
 
+def _prompt_bool(label: str, current: bool) -> bool:
+    while True:
+        print(f"{label} (y/n，回车保持 {'y' if current else 'n'}):")
+        answer = input().strip().lower()
+        if not answer:
+            return current
+        if answer in ("y", "n"):
+            return answer == "y"
+        print("请输入 y 或 n。")
+
+
 def prompt_runtime_env(
     cfg: PipelineConfig,
     strategy: OffloadStrategy,
     compile_mode: CompileMode,
-) -> tuple[OffloadStrategy, CompileMode]:
-    """交互式更新运行环境参数 (模型类型、模型路径、卸载策略、编译档位)"""
+    vae_options: VaeDecodeOptions,
+) -> tuple[OffloadStrategy, CompileMode, VaeDecodeOptions]:
+    """交互式更新模型、卸载策略、编译档位和 VAE 解码选项。"""
     print("交互设置: 运行环境 (直接回车保持当前状态)")
     print(
         "[注意] 模型类型与路径允许手动指定，但始终会被最新读取的配置文件覆盖"
@@ -370,7 +389,11 @@ def prompt_runtime_env(
                 f"已忽略无效档位 '{new_comp}'，保持当前参数: {compile_mode.name}"
             )
 
-    return strategy, compile_mode
+    vae_options = VaeDecodeOptions(
+        parallel=_prompt_bool("VAE 自动批量解码 (ASYM)", vae_options.parallel),
+        tiling=_prompt_bool("VAE 分片解码", vae_options.tiling),
+    )
+    return strategy, compile_mode, vae_options
 
 
 def load_config(toml_path: str = default_cfg_file) -> tuple[PipelineConfig, bool]:
@@ -394,7 +417,7 @@ def load_config(toml_path: str = default_cfg_file) -> tuple[PipelineConfig, bool
 
 
 def init_config() -> (
-    tuple[bool, bool, OffloadStrategy, CompileMode, str, PipelineConfig]
+    tuple[bool, bool, OffloadStrategy, CompileMode, VaeDecodeOptions, str, PipelineConfig]
 ):
     """解析命令行参数与显存调度策略，初始化执行状态"""
     parser = argparse.ArgumentParser(description="T2I 本地推理引擎")
@@ -422,7 +445,20 @@ def init_config() -> (
         default=DEFAULT_COMPILE_MODE,
         help="底层算子编译档位",
     )
+    parser.add_argument(
+        "--vae-parallel",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_VAE_OPTIONS.parallel,
+        help="ASYM 自动按显存选择 VAE 解码批量（1–8 张，默认开启）",
+    )
+    parser.add_argument(
+        "--vae-tiling",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_VAE_OPTIONS.tiling,
+        help="所有策略使用 512 像素 VAE 分片解码（默认关闭）",
+    )
     args: argparse.Namespace = parser.parse_args()
+    vae_options = VaeDecodeOptions(parallel=args.vae_parallel, tiling=args.vae_tiling)
 
     init_ok: bool = True
     is_interactive: bool = args.config is None
@@ -445,4 +481,4 @@ def init_config() -> (
             logger.error("内部缺省配置缺少核心参数: model_id")
             init_ok = False
 
-    return init_ok, is_interactive, args.offload, args.compile, cfg_name, cfg
+    return init_ok, is_interactive, args.offload, args.compile, vae_options, cfg_name, cfg
