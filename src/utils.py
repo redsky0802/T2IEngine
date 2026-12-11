@@ -92,28 +92,31 @@ def calculate_vae_batch_size(
     *,
     tile_latent_size: int | None = None,
 ) -> int:
-    """按 ComfyUI 的 8× AutoencoderKL 解码预算估算批量，分片时取最大实际 tile。"""
+    """按驱动报告的空闲显存和 8× AutoencoderKL 的单张解码预算估算批量。"""
     if num_samples <= 1:
         return 1
 
     if tile_latent_size is not None:
         latent_height = min(latent_height, tile_latent_size)
         latent_width = min(latent_width, tile_latent_size)
-    platform_ratio = 1.0
-    sample_bytes = (
-        2178 * latent_height * latent_width * 64 * dtype.itemsize * platform_ratio
-    )
+    # ComfyUI 的基础估算：每个 latent 像素对应 8×8 个输出像素。
+    sample_bytes = 2178 * latent_height * latent_width * 8 * 8 * dtype.itemsize
 
     gib = 1024**3
-    free_bytes, _ = torch.cuda.mem_get_info()
-    pooled_free = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-    reserve_gib = 3.5 if os.path.exists("/dev/dxg") else 1.5
-    usable_bytes = max(0, free_bytes + pooled_free - reserve_gib * gib)
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    # ROCm/WSL2 的 ROCDXG 与 Linux 一样报告整卡物理空闲量。
+    # 其他 WSL 后端沿用原有的 3.5 GiB 余量。
+    reserve_gib = 3.5 if torch.version.hip is None and os.path.exists("/dev/dxg") else 1
+    usable_bytes = max(0, free_bytes - int(reserve_gib * gib))
+    logger.debug(
+        "VRAM 已用 %.2f / %.2f GiB | 空闲 %.2f GiB | 安全余量 %.2f GiB",
+        (total_bytes - free_bytes) / gib, total_bytes / gib, free_bytes / gib, reserve_gib,
+    )
     logger.debug(
         "VAE 解码预算 | 可用 %.2f GiB | 单张 %.2f GiB",
         usable_bytes / gib, sample_bytes / gib,
     )
-    return max(1, min(num_samples, 8, int(usable_bytes // sample_bytes)))
+    return max(1, min(num_samples, 8, usable_bytes // sample_bytes))
 
 
 def save_image_task(
