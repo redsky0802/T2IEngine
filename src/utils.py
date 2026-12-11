@@ -64,7 +64,7 @@ def vacuum_memory() -> None:
         retries, ooms = stats["num_alloc_retries"], stats["num_ooms"]
         prev_retries, prev_ooms = _last_allocator_counts.get(device, (0, 0))
         logger.debug(
-            "区间峰值 | 占用 %.0f MiB | 预留 %.0f MiB | 重试 %d | OOM %d",
+            "VRAM 区间峰值 | 占用 %.0f MiB | 预留 %.0f MiB | 重试 %d | OOM %d",
             stats["allocated_bytes.all.peak"] / mib,
             stats["reserved_bytes.all.peak"] / mib,
             retries - prev_retries,
@@ -99,7 +99,7 @@ def calculate_vae_batch_size(
     if tile_latent_size is not None:
         latent_height = min(latent_height, tile_latent_size)
         latent_width = min(latent_width, tile_latent_size)
-    platform_ratio = 2.73 if torch.version.hip else 1.0
+    platform_ratio = 1.0
     sample_bytes = (
         2178 * latent_height * latent_width * 64 * dtype.itemsize * platform_ratio
     )
