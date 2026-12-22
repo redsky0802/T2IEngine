@@ -1,7 +1,7 @@
 import os
 import sys
 import logging
-from typing import ClassVar
+from typing import ClassVar, TextIO
 
 # ==========================================
 # 1. 全局日志配置
@@ -48,13 +48,13 @@ def setup_pipeline_logger(app_name: str = "") -> logging.Logger:
         logger.setLevel(logging.DEBUG if ENABLE_DEBUG_LOG else logging.INFO)
 
         # 常规日志输出到 STDOUT
-        stdout_handler: logging.StreamHandler = logging.StreamHandler(sys.stdout)
+        stdout_handler: logging.StreamHandler[TextIO] = logging.StreamHandler(sys.stdout)
         stdout_handler.addFilter(lambda record: record.levelno <= logging.INFO)
         stdout_handler.setFormatter(ANSIFormatter(app_name))
         logger.addHandler(stdout_handler)
 
         # 异常日志输出到 STDERR
-        stderr_handler: logging.StreamHandler = logging.StreamHandler(sys.stderr)
+        stderr_handler: logging.StreamHandler[TextIO] = logging.StreamHandler(sys.stderr)
         stderr_handler.setLevel(logging.WARNING)
         stderr_handler.setFormatter(ANSIFormatter(app_name))
         logger.addHandler(stderr_handler)
