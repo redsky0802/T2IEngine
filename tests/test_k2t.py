@@ -1,8 +1,10 @@
 """用本地微型模型对照 Krea2Pipeline 直出和 ASYM 解码。"""
 
+import gc
 import json
 import sys
 import unittest
+import weakref
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -26,6 +28,32 @@ finally:
 
 
 class K2TTests(unittest.TestCase):
+    def test_close_releases_compiled_scaled_blocks(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root, out = Path(tmp.name) / "a", Path(tmp.name) / "b"
+        tiny_k2t(root)
+        pack_k2t.pack(root, out, None, write=True, stats=False)
+        engine = K2TPipeline()
+        with patch("pipeline.check_vram"), patch.object(K2TScaledTransformer, "compile"):
+            engine.init_pipeline(str(out), OffloadStrategy.ASYM, CompileMode.DEFAULT)
+
+        # 模拟 FX 元数据持有各层的动态类，无需在单元测试中启动编译器。
+        dit = engine.pipe.transformer
+        blocks = [*dit.transformer_blocks, dit.final_layer]
+        classes = [type(block) for block in blocks]
+        refs = [weakref.ref(block) for block in blocks]
+        weights = [weakref.ref(p) for block in blocks for p in block.parameters()]
+        self.assertTrue(any(p.dtype == FP8 for p in dit.parameters()))
+        del dit, blocks
+
+        engine.close()
+        engine.close()
+        gc.collect()
+        for cls, ref in zip(classes, refs, strict=True):
+            self.assertIsNone(ref(), cls.__name__)
+        self.assertTrue(all(ref() is None for ref in weights))
+
     @torch.no_grad()
     def test_native_and_scaled(self) -> None:
         tmp = TemporaryDirectory()

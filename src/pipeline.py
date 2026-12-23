@@ -159,16 +159,19 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             pipe.transformer.compile(mode="reduce-overhead", fullgraph=False)
         logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
 
+    def _release_pipeline(self, pipe: PipeT) -> None:
+        """卸除钩子。子类可在此之后解除模型特有的引用。"""
+        # SEQ 可能持有 meta 参数，不能在这里对整条管线调用 to("cpu")。
+        if self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+            remove_hooks: Callable[[], None] = pipe.remove_all_hooks
+            remove_hooks()
+
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None
         if pipe is None:
             return
         try:
-            # SEQ 可能持有 meta 参数，不能在这里对整条管线调用 to("cpu")。
-            if self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
-                remove_hooks: Callable[[], None] = pipe.remove_all_hooks
-                remove_hooks()
-                del remove_hooks  # 绑定方法也持有 pipe，回收前先解除引用。
+            self._release_pipeline(pipe)
         finally:
             del pipe
             vacuum_memory()
