@@ -136,18 +136,6 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def _configure_pipeline(self) -> None:
         pipe = self.pipe
         check_vram(pipe.text_encoder, pipe.transformer, pipe.vae, self.strategy)
-        start = time.time()
-        if self.compile_mode == CompileMode.EXTREME:
-            pipe.transformer = torch.compile(
-                pipe.transformer, mode="reduce-overhead", fullgraph=False
-            )
-        elif self.compile_mode == CompileMode.DEFAULT:
-            pipe.transformer = torch.compile(
-                pipe.transformer, mode="default", fullgraph=False, dynamic=True
-            )
-
-        if self.compile_mode != CompileMode.NONE:
-            logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
 
         start = time.time()
         if self.strategy == OffloadStrategy.NONE:
@@ -159,6 +147,17 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         else:
             pipe.to("cpu")
         logger.debug("显存调度策略配置完成 | 耗时 %.2fs", time.time() - start)
+
+        if self.compile_mode == CompileMode.NONE:
+            return
+
+        # 原位编译保留模块身份，避免 Accelerate 在包装器和原模块上重复挂钩。
+        start = time.time()
+        if self.compile_mode == CompileMode.DEFAULT:
+            pipe.transformer.compile(mode="default", fullgraph=False, dynamic=True)
+        elif self.compile_mode == CompileMode.EXTREME:
+            pipe.transformer.compile(mode="reduce-overhead", fullgraph=False)
+        logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
 
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None

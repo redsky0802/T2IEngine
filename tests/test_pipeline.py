@@ -173,6 +173,53 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(module.to.call_args_list, [call("cuda"), call("cpu")])
         self.assertFalse(self.cfg._executed_seeds)
 
+    def test_compile_in_place_after_device_setup(self) -> None:
+        setup = {
+            OffloadStrategy.NONE: call.to("cuda"),
+            OffloadStrategy.MODULE: call.enable_model_cpu_offload(),
+            OffloadStrategy.SEQ: call.enable_sequential_cpu_offload(),
+            OffloadStrategy.TEXT: call.to("cpu"),
+            OffloadStrategy.ASYM: call.to("cpu"),
+        }
+        compilation = {
+            CompileMode.NONE: (),
+            CompileMode.DEFAULT: (
+                call.transformer.compile(mode="default", fullgraph=False, dynamic=True),
+            ),
+            CompileMode.EXTREME: (
+                call.transformer.compile(mode="reduce-overhead", fullgraph=False),
+            ),
+        }
+        for strategy in OffloadStrategy:
+            for mode in CompileMode:
+                with self.subTest(strategy=strategy, mode=mode):
+                    engine, pipe = ZitPipeline(), MagicMock()
+                    transformer = pipe.transformer
+                    with (
+                        patch.object(engine, "_load_pipeline", return_value=pipe),
+                        patch.object(torch, "compile") as wrap,
+                    ):
+                        engine.init_pipeline("local", strategy, mode)
+                    wrap.assert_not_called()
+                    self.assertIs(pipe.transformer, transformer)
+                    self.assertEqual(pipe.method_calls, [setup[strategy], *compilation[mode]])
+                    engine.close()
+
+    def test_compile_failure_removes_offload_hooks(self) -> None:
+        for strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+            with self.subTest(strategy=strategy):
+                engine, pipe = ZitPipeline(), MagicMock()
+                pipe.transformer.compile.side_effect = RuntimeError("compile failed")
+                with (
+                    patch.object(engine, "_load_pipeline", return_value=pipe),
+                    self.assertRaisesRegex(RuntimeError, "compile failed"),
+                ):
+                    engine.init_pipeline("local", strategy, CompileMode.DEFAULT)
+                engine.close()
+                pipe.remove_all_hooks.assert_called_once_with()
+                with self.assertRaises(RuntimeError):
+                    _ = engine.pipe
+
     def test_preflight_before_compile_or_transfer(self) -> None:
         engine = ZitPipeline()
         pipe = MagicMock()
@@ -184,6 +231,7 @@ class PipelineTests(unittest.TestCase):
         ):
             engine.init_pipeline("local", OffloadStrategy.ASYM, CompileMode.DEFAULT)
         compile_model.assert_not_called()
+        pipe.transformer.compile.assert_not_called()
         pipe.to.assert_not_called()
         with self.assertRaises(RuntimeError):
             _ = engine.pipe
