@@ -49,6 +49,7 @@ def check_vram(
         OffloadStrategy.NONE: _weight_bytes(*components),
         OffloadStrategy.MODULE: max(text, dit, decoder),
         OffloadStrategy.SEQ: layer,
+        # TEXT 逐张解码时 DiT 仍驻留。即使权重能放下，VAE 的激活和卷积工作空间也可能导致 OOM。
         OffloadStrategy.TEXT: max(text, _weight_bytes(transformer, vae)),
         OffloadStrategy.ASYM: max(text, dit, decoder),
     }

@@ -103,7 +103,10 @@ def calculate_vae_batch_size(
     if tile_latent_size is not None:
         latent_height = min(latent_height, tile_latent_size)
         latent_width = min(latent_width, tile_latent_size)
-    # ComfyUI 的基础估算：每个 latent 像素对应 8×8 个输出像素。
+    # 采用 ComfyUI 的 AutoencoderKL 基础系数 2178，按 8×8 将 latent 面积换算为输出像素数。
+    # MIOpen 的卷积工作空间随输入形状和算法变化，因此不套用固定的 AMD 倍率 2.73。
+    # 在 Gentoo（gfx1201，ROCm 10.2，FAST）上实测 ZIT 单张 1024×1024 BF16 整图解码，
+    # 设置 MIOPEN_DEBUG_DISABLE_FIND_DB=1 后，扣除基线的显存峰值从 6016 降至 2434 MiB。
     sample_bytes = 2178 * latent_height * latent_width * 8 * 8 * dtype.itemsize
 
     gib = 1024**3
