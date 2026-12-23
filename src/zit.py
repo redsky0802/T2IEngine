@@ -72,14 +72,13 @@ class ZitPipeline(
         warmup = generator is None
         if warmup:
             self._prepare_rope_cache(embeds[0].device)
-        # ZIT 实测去掉 +1 会残留噪声。单步预热和正式采样的步数必须分开。
         output = cast(
             "ZImagePipelineOutput",
             self.pipe(
                 prompt_embeds=embeds,
                 width=cfg.width,
                 height=cfg.height,
-                num_inference_steps=1 if warmup else cfg.steps + 1,
+                num_inference_steps=1 if warmup else cfg.steps,
                 guidance_scale=0.0,
                 generator=generator,
                 output_type="latent" if latent else "pil",

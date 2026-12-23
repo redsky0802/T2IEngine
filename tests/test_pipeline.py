@@ -42,7 +42,6 @@ class PipelineTests(unittest.TestCase):
             prompts={"a": "one", "b": "two"},
             count=2,
             seeds=[73, 42],
-            steps=8,
         )
         self.enterContext(patch.object(pipeline, "vacuum_memory"))
         self.enterContext(patch.object(pipeline, "check_vram"))
@@ -90,7 +89,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(rope.call_count, 2)
                 pipe.vae.enable_tiling.assert_called_once()
                 args = [item.kwargs for item in pipe.call_args_list]
-                self.assertEqual([x["num_inference_steps"] for x in args], [1, 1, 9, 9, 9, 9])
+                self.assertEqual([x["num_inference_steps"] for x in args], [1, 1, 8, 8, 8, 8])
                 self.assertTrue(all(x["guidance_scale"] == 0.0 for x in args))
                 self.assertEqual(
                     [x["output_type"] for x in args],
@@ -110,7 +109,9 @@ class PipelineTests(unittest.TestCase):
                             )
                         path.unlink()
                 with (self.cfg.outdir / "zit.toml").open("rb") as file:
-                    self.assertEqual(tomllib.load(file)["generation"]["seeds"], self.cfg.seeds)
+                    generation = tomllib.load(file)["generation"]
+                self.assertEqual(generation["seeds"], self.cfg.seeds)
+                self.assertEqual(generation["steps"], 8)
                 engine.close()
                 engine.close()
                 self.assertEqual(
@@ -152,11 +153,13 @@ class PipelineTests(unittest.TestCase):
         ):
             engine.dispatch_pipeline(self.cfg)
         steps = [c.kwargs["num_inference_steps"] for c in pipe.call_args_list]
-        self.assertEqual(steps, [1, 1, 5, 5])
+        self.assertEqual(steps, [1, 1, 4, 4])
         self.assertTrue((self.cfg.outdir / "zit-73-a.png").is_file())
         self.assertFalse((self.cfg.outdir / "zit-73-b.png").exists())
         with (self.cfg.outdir / "zit.toml").open("rb") as file:
-            self.assertEqual(tomllib.load(file)["generation"]["seeds"], [73])
+            generation = tomllib.load(file)["generation"]
+        self.assertEqual(generation["seeds"], [73])
+        self.assertEqual(generation["steps"], 4)
 
     def test_asym_decode_failure_unloads_vae(self) -> None:
         engine, pipe = self.model(OffloadStrategy.ASYM)
