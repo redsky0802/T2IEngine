@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from PIL import Image
 
+import k2t  # noqa: F401  # 触发 K2TPipeline 子类注册
 import zit  # noqa: F401  # 触发 ZitPipeline 子类注册
 from base import BasePipeline
 from config import (
@@ -47,7 +48,8 @@ def display_runtime_status(
     print(f" 编译档位 : {compile_mode.upper()}")
     print(f" VAE 分片 : {'开启' if vae_options.tiling else '关闭'}")
     if strategy == OffloadStrategy.ASYM:
-        print(f" VAE 批量 : {'自动' if vae_options.parallel else '单张'}")
+        auto = vae_options.parallel and model_type == ModelType.ZIT
+        print(f" VAE 批量 : {'自动' if auto else '单张'}")
     print("=" * 55 + "\n")
 
 

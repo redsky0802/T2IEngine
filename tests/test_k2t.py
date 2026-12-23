@@ -1,0 +1,87 @@
+"""用本地微型模型对照 Krea2Pipeline 直出和 ASYM 解码。"""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast
+from unittest.mock import patch
+
+import torch
+from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
+from diffusers.pipelines.krea2.pipeline_output import Krea2PipelineOutput
+from PIL import Image
+
+from models import pack_k2t
+from models.k2t_scaled import FP8, K2TScaledTransformer
+from tests.test_models import tiny_k2t
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+try:
+    from config import CompileMode, OffloadStrategy, PipelineConfig
+    from k2t import K2TPipeline
+finally:
+    sys.path.pop(0)
+
+
+class K2TTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_native_and_scaled(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.default_generator.manual_seed(17)
+        root, out = Path(tmp.name) / "a", Path(tmp.name) / "b"
+        tiny_k2t(root)
+        path = root / "model_index.json"
+        index = json.loads(path.read_text(encoding="utf-8"))
+        # 微型 Qwen 只有一层。原版索引缺省蒸馏标志时仍使用 Turbo 调度。
+        index["text_encoder_select_layers"] = [1] * 12
+        del index["is_distilled"]
+        path.write_text(json.dumps(index), encoding="utf-8")
+        pack_k2t.pack(root, out, None, write=True, stats=False)
+        self.enterContext(patch("pipeline.check_vram"))
+        self.enterContext(patch("pipeline.vacuum_memory"))
+        for folder, cls in ((root, Krea2Transformer2DModel), (out, K2TScaledTransformer)):
+            with self.subTest(folder=folder):
+                cfg = PipelineConfig.from_toml_dict(
+                    {
+                        "model": {"model_type": "k2t", "model_id": str(folder)},
+                        "generation": {"width": 95, "height": 63},
+                    }
+                )
+                self.assertEqual((cfg.steps, cfg.prefix), (8, "k2t"))
+                engine = K2TPipeline()
+                engine.init_pipeline(cfg.model_id, OffloadStrategy.ASYM, CompileMode.NONE)
+                pipe = engine.pipe
+                pipe.set_progress_bar_config(disable=True)
+                self.assertIs(type(pipe.transformer), cls)
+                self.assertTrue(pipe.config["is_distilled"])
+                text = "a" * 40
+                prompt = engine._encode_prompt(text)
+                self.assertEqual(prompt[1].dtype, torch.bool)
+                self.assertTrue((~prompt[1][:, :-1] & prompt[1][:, 1:]).any())
+
+                expected = cast(
+                    Krea2PipelineOutput,
+                    pipe(
+                        prompt=text,
+                        width=cfg.width,
+                        height=cfg.height,
+                        num_inference_steps=8,
+                        guidance_scale=0.0,
+                        generator=torch.Generator().manual_seed(42),
+                    ),
+                )
+                image = cast(Image.Image, expected.images[0])
+                z = engine._sample(cfg, prompt, torch.Generator().manual_seed(42), latent=True)
+                assert isinstance(z, torch.Tensor)
+                self.assertEqual(z.shape, (1, 24, 64))
+                pixels = engine._decode_latents(z, cfg)
+                self.assertEqual(pixels.shape, (1, 3, 64, 96))
+                images = cast(list[Image.Image], pipe.image_processor.postprocess(pixels))
+                self.assertEqual(images[0].tobytes(), image.tobytes())
+                if folder == out:
+                    self.assertEqual(sum(p.dtype == FP8 for p in pipe.transformer.parameters()), 8)
+                engine.close()

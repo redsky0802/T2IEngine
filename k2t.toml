@@ -1,0 +1,17 @@
+[model]
+model_type = "k2t"
+# 原版和混合精度目录共用同一套配置，按 model_index.json 选择加载方式。
+model_id = "~/ai/k2t-scaled"
+# model_id = "~/ai/k2t-model"
+
+[generation]
+width = 1024
+height = 1024
+count = 1
+seeds = [42]
+steps = 8
+outdir = "./outputs"
+prefix = "k2t"
+
+[prompts]
+sample = "A red tram crossing a stone bridge in the rain at dusk. Warm light from the tram windows reflects in the river below."

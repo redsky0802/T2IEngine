@@ -50,7 +50,17 @@ DIFFUSERS_DISABLE_REMOTE_CODE=1 python -m models k2t check --out ~/ai/k2t-repack
 
 ### 在 T2IEngine 中加载
 
-同一份成品可以走两条路径。在仓库根目录使用本地实现，或在 `src/` 中从 `k2t_weights` 导入同名函数。
+在仓库根目录运行 [k2t.toml](../k2t.toml) 示例。保持 `model_type = "k2t"`，只改 `model_id` 即可在 `~/ai/k2t-scaled` 和 `~/ai/k2t-model` 之间切换。引擎按本地索引和组件配置识别两种格式。
+
+```bash
+python src/main.py -c k2t.toml --offload asym --compile none
+```
+
+K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。可选 `asym`（默认）、`text`、`module`、`seq` 和 `none`。显存预检只估算权重下限。若 ASYM 放不下 DiT，可手动指定 `--offload seq`。
+
+ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 逐张解码。`--vae-parallel` 暂不改变 K2T 的解码批量。`--vae-tiling` 使用 VAE 自带的分片参数。
+
+在仓库根目录使用 Python 加载混合精度成品时，可以直接调用以下函数。在 `src/` 中可从 `k2t_weights` 导入同名函数。
 
 ```python
 from models.k2t_local import load_scaled_pipeline

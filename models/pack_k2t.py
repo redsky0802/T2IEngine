@@ -16,7 +16,7 @@ from torch import Tensor, nn
 
 from . import k2t_scaled
 from .common import read_index, staging, validate_target
-from .k2t_local import COMPONENT, load_scaled_pipeline
+from .k2t_local import COMPONENT, load_scaled_pipeline, original_transformer_config
 from .k2t_scaled import BF16, FORMAT, FP8, PROJECTOR, STEM, K2TScaledTransformer, layout
 
 PARTS = ("tokenizer", "scheduler", "text_encoder", "vae")
@@ -203,14 +203,7 @@ def pack(root: Path, target: Path, mixed: Path | None, *, write: bool, stats: bo
     if write:
         validate_target(root, target)
     source = read_index(root, "Krea2Pipeline")
-    config = json.loads((root / "transformer/config.json").read_text(encoding="utf-8"))
-    if (
-        source.get("is_distilled", True) is not True
-        or source.get("patch_size", 2) != 2
-        or source["transformer"] != ["diffusers", "Krea2Transformer2DModel"]
-        or config.get("_class_name") != "Krea2Transformer2DModel"
-    ):
-        raise ValueError("需要 Krea-2-Turbo 原版 Diffusers 目录")
+    config = original_transformer_config(root, source)
     with torch.device("meta"):
         model = cast(K2TScaledTransformer, K2TScaledTransformer.from_config(config))
     types = layout(model)

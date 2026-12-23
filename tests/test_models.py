@@ -32,7 +32,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
 
 from models import pack_k2t, pack_zit
 from models.common import staging
-from models.k2t_local import load_scaled_pipeline
+from models.k2t_local import load_k2t_pipeline, load_scaled_pipeline
 from models.k2t_scaled import FORMAT, FP8, PROJECTOR, STEM, K2TScaledTransformer, layout
 
 
@@ -198,21 +198,29 @@ class ModelTests(unittest.TestCase):
 
     def test_k2t_reject_wrong_index(self) -> None:
         tiny_k2t(self.root)
+        with self.assertRaises(ValueError):
+            load_scaled_pipeline(self.root)
         pack_k2t.pack(self.root, self.out, None, write=True, stats=False)
         path = self.out / "model_index.json"
         index = json.loads(path.read_text(encoding="utf-8"))
         for key, value in (
             ("transformer", ["other", "K2TScaledTransformer"]),
             ("transformer", ["models.k2t_scaled", "OtherTransformer"]),
+            ("transformer", ["diffusers", "Krea2Transformer2DModel"]),
             ("is_distilled", False),
             ("patch_size", 4),
         ):
             with self.subTest(key=key, value=value):
                 path.write_text(json.dumps({**index, key: value}), encoding="utf-8")
-                with patch.object(K2TScaledTransformer, "from_pretrained") as load_dit:
-                    with self.assertRaises(ValueError):
-                        load_scaled_pipeline(self.out)
+                with (
+                    patch.object(K2TScaledTransformer, "from_pretrained") as load_dit,
+                    patch.object(Krea2Pipeline, "from_pretrained") as load_pipe,
+                ):
+                    for loader in (load_scaled_pipeline, load_k2t_pipeline):
+                        with self.assertRaises(ValueError):
+                            loader(self.out)
                     load_dit.assert_not_called()
+                    load_pipe.assert_not_called()
 
     def test_k2t_repository_loader(self) -> None:
         tiny_k2t(self.root)

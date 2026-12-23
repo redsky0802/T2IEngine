@@ -1,4 +1,4 @@
-"""无需显卡或下载权重，验证调度顺序、ZIT 采样参数和管线生命周期。"""
+"""无需显卡或下载权重，验证调度顺序、采样参数和管线生命周期。"""
 
 import sys
 import tomllib
@@ -22,6 +22,7 @@ try:
         PipelineConfig,
         VaeDecodeOptions,
     )
+    from k2t import K2TPipeline
     from main import PipelineSession
     from zit import ZitPipeline
 finally:
@@ -120,6 +121,53 @@ class PipelineTests(unittest.TestCase):
                 )
                 with self.assertRaises(RuntimeError):
                     _ = engine.pipe
+
+    def test_k2t_sampling(self) -> None:
+        self.cfg.model_type = ModelType.K2T
+        self.cfg.steps = 6
+        self.cfg.prompts = {"a": "one"}
+        mask = torch.tensor([[True, False, False, True]])
+        embeds = torch.randn(1, 4, 12, 16, dtype=torch.bfloat16)
+        for strategy in OffloadStrategy:
+            with self.subTest(strategy=strategy):
+                engine = BasePipeline.create(ModelType.K2T)
+                assert isinstance(engine, K2TPipeline)
+                pipe = MagicMock()
+                pipe._execution_device = torch.device("cpu")
+                pipe.encode_prompt.return_value = embeds, mask
+                pipe.vae.dtype = torch.bfloat16
+                z = torch.ones(1, 24, 64)
+                image = Image.new("RGB", (96, 64))
+                asym = strategy == OffloadStrategy.ASYM
+                pipe.side_effect = [
+                    SimpleNamespace(images=z),
+                    SimpleNamespace(images=z if asym else [image]),
+                    SimpleNamespace(images=z if asym else [image]),
+                ]
+                pipe.image_processor.postprocess.return_value = [image]
+                with (
+                    patch("k2t.load_k2t_pipeline", return_value=pipe),
+                    patch.object(engine, "_decode_latents", return_value=z) as decode,
+                ):
+                    engine.init_pipeline("local", strategy, CompileMode.NONE)
+                    engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(tiling=True))
+                    engine.close()
+                pipe.transformer.set_attention_backend.assert_called_once_with("native")
+                pipe.vae.enable_tiling.assert_called_once()
+                pipe.encode_prompt.assert_called_once_with(prompt="one")
+                args = [c.kwargs for c in pipe.call_args_list]
+                self.assertEqual([x["num_inference_steps"] for x in args], [1, 6, 6])
+                self.assertEqual(
+                    [x["output_type"] for x in args],
+                    ["latent"] + ["latent" if asym else "pil"] * 2,
+                )
+                for params in args:
+                    self.assertEqual(params["guidance_scale"], 0.0)
+                    self.assertEqual(params["prompt_embeds_mask"].dtype, torch.bool)
+                    self.assertTrue(torch.equal(params["prompt_embeds_mask"], mask))
+                    self.assertTrue(torch.equal(params["prompt_embeds"], embeds))
+                sizes = [c.args[0].shape[0] for c in decode.call_args_list]
+                self.assertEqual(sizes, [1, 1] if asym else [])
 
     def test_interrupt_during_manual_offload(self) -> None:
         for strategy in (OffloadStrategy.TEXT, OffloadStrategy.ASYM):
