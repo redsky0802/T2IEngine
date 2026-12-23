@@ -154,6 +154,27 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
 
         return cpu_embeds_buffer
 
+    def _encode_with_text_offload(
+        self, prompts: dict[str, str]
+    ) -> list[tuple[str, list[torch.Tensor]]]:
+        """TEXT 和 ASYM 只在提取文本特征期间将编码器移入显存。"""
+        logger.info("阶段一: 提取文本特征并卸载文本编码器")
+        t_start = time.time()
+        encoder = self.pipe.text_encoder
+        try:
+            encoder.to("cuda")
+            vacuum_memory()
+            logger.debug(f"文本编码器加载至显存 | 耗时: {time.time() - t_start:.2f}s")
+            embeds = self._extract_text_embeds(prompts)
+        finally:
+            # 采样已传入 prompt_embeds，不再调用编码器。置 None 会改写组件注册信息。
+            encoder.to("cpu")
+            vacuum_memory()
+        logger.info(
+            f"文本特征已转存，文本编码器已卸载至内存 | 耗时: {time.time() - t_start:.2f}s"
+        )
+        return embeds
+
     def _prepare_rope_cache(self, inference_device: torch.device) -> None:
         """首次预热时由 Diffusers 在 CPU 建表，并在推理设备上复用原版复数表。"""
         rope = self.pipe.transformer.rope_embedder
@@ -269,27 +290,8 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
     def _run_text_offload_pipeline(self, cfg: PipelineConfig) -> None:
         """执行文本卸载推理: 仅卸载 Text Encoder，Transformer 与 VAE 常驻显存"""
         pipe = self.pipe
-        logger.info("阶段一: 提取文本特征并隔离文本编码器")
-
-        # 唤醒文本编码器
-        if getattr(pipe, "text_encoder", None) is None:
-            pipe.text_encoder = pipe.text_encoder_backup
-
         t_start: float = time.time()
-        pipe.text_encoder.to("cuda")
-        vacuum_memory()
-        logger.debug(f"文本编码器加载至显存 | 耗时: {time.time() - t_start:.2f}s")
-
-        cpu_embeds_buffer = self._extract_text_embeds(cfg.prompts)
-
-        # 隔离文本编码器组件
-        pipe.text_encoder_backup = pipe.text_encoder
-        pipe.text_encoder.to("cpu")
-        pipe.text_encoder = None
-        vacuum_memory()
-        logger.info(
-            f"文本特征已转存，文本编码器已卸载至内存 | 耗时: {time.time() - t_start:.2f}s"
-        )
+        cpu_embeds_buffer = self._encode_with_text_offload(cfg.prompts)
 
         logger.info("阶段二: 启动推理循环 (文本卸载模式)")
         t_load: float = time.time()
@@ -364,27 +366,8 @@ class ZitPipeline(BasePipeline, model_type=ModelType.ZIT):
     ) -> None:
         """执行非对称卸载推理: 按计算阶段动态加载/卸载模型组件，通过内存缓冲潜变量"""
         pipe = self.pipe
-        logger.info("阶段一: 提取文本特征并隔离文本编码器")
-
-        # 唤醒文本编码器
-        if getattr(pipe, "text_encoder", None) is None:
-            pipe.text_encoder = pipe.text_encoder_backup
-
         t_start: float = time.time()
-        pipe.text_encoder.to("cuda")
-        vacuum_memory()
-        logger.debug(f"文本编码器加载至显存 | 耗时: {time.time() - t_start:.2f}s")
-
-        cpu_embeds_buffer = self._extract_text_embeds(cfg.prompts)
-
-        # 隔离文本编码器组件
-        pipe.text_encoder_backup = pipe.text_encoder
-        pipe.text_encoder.to("cpu")
-        pipe.text_encoder = None
-        vacuum_memory()
-        logger.info(
-            f"文本特征已转存，文本编码器已卸载至内存 | 耗时: {time.time() - t_start:.2f}s"
-        )
+        cpu_embeds_buffer = self._encode_with_text_offload(cfg.prompts)
 
         logger.info("阶段二: 启动 Transformer 推理 (潜变量缓冲模式)")
         t_dit_load: float = time.time()
