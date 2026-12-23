@@ -48,9 +48,9 @@ python -m models k2t build \
 DIFFUSERS_DISABLE_REMOTE_CODE=1 python -m models k2t check --out ~/ai/k2t-repacked
 ```
 
-### 在仓库中加载
+### 在 T2IEngine 中加载
 
-同一份成品可以走两条路径。在仓库根目录执行以下代码可使用本地实现。
+同一份成品可以走两条路径。在仓库根目录使用本地实现，或在 `src/` 中从 `k2t_weights` 导入同名函数。
 
 ```python
 from models.k2t_local import load_scaled_pipeline
