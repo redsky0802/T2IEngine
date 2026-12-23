@@ -7,12 +7,10 @@ import os
 import time
 from importlib.util import find_spec
 from pathlib import Path
-from PIL import Image
 
 import psutil
 import torch
-
-from config import PipelineConfig
+from PIL import Image
 
 # 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
 logger: logging.Logger = logging.getLogger(__name__)
@@ -84,6 +82,12 @@ def resolve_attention_backend() -> str:
     return "_native_flash"
 
 
+def vram_reserve_bytes() -> int:
+    """Linux 和 WSL2 ROCm 留 1 GiB，WSL2 的其他后端保留 3.5 GiB。"""
+    reserve_gib = 3.5 if torch.version.hip is None and os.path.exists("/dev/dxg") else 1
+    return int(reserve_gib * 1024**3)
+
+
 def calculate_vae_batch_size(
     num_samples: int,
     latent_height: int,
@@ -104,13 +108,11 @@ def calculate_vae_batch_size(
 
     gib = 1024**3
     free_bytes, total_bytes = torch.cuda.mem_get_info()
-    # ROCm/WSL2 的 ROCDXG 与 Linux 一样报告整卡物理空闲量。
-    # 其他 WSL 后端沿用原有的 3.5 GiB 余量。
-    reserve_gib = 3.5 if torch.version.hip is None and os.path.exists("/dev/dxg") else 1
-    usable_bytes = max(0, free_bytes - int(reserve_gib * gib))
+    reserve_bytes = vram_reserve_bytes()
+    usable_bytes = max(0, free_bytes - reserve_bytes)
     logger.debug(
         "VRAM 已用 %.2f / %.2f GiB | 空闲 %.2f GiB | 安全余量 %.2f GiB",
-        (total_bytes - free_bytes) / gib, total_bytes / gib, free_bytes / gib, reserve_gib,
+        (total_bytes - free_bytes) / gib, total_bytes / gib, free_bytes / gib, reserve_bytes / gib,
     )
     logger.debug(
         "VAE 解码预算 | 可用 %.2f GiB | 单张 %.2f GiB",
@@ -119,21 +121,13 @@ def calculate_vae_batch_size(
     return max(1, min(num_samples, 8, usable_bytes // sample_bytes))
 
 
-def save_image_task(
-    img: Image.Image,
-    cfg: PipelineConfig,
-    seed: int,
-    key: str,
-) -> None:
-    """后台线程异步执行 PNG 压缩与落盘，统一提供目录检查与 I/O 异常保护"""
-    if not cfg.outdir.is_dir():
-        logger.error(
-            f"输出目录不存在，跳过图片保存 (seed={seed}, key={key}): {cfg.outdir}"
-        )
+def save_image_task(img: Image.Image, out_path: Path) -> None:
+    """后台线程只负责 PNG 压缩和写入，文件名和种子由主线程确定。"""
+    out_file = out_path.name
+    if not out_path.parent.is_dir():
+        logger.error("输出目录不存在，跳过图片保存: %s", out_path)
         return
 
-    out_file: str = cfg.format_filename(seed, key)
-    out_path: Path = cfg.outdir / out_file
     try:
         t0: float = time.time()
         img.save(out_path)

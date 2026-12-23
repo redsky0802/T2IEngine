@@ -1,0 +1,307 @@
+"""Diffusers 管线共用的推理调度与组件生命周期。"""
+
+from __future__ import annotations
+
+import cProfile
+import io
+import logging
+import os
+import pstats
+import time
+from abc import abstractmethod
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
+
+import torch
+
+from base import BasePipeline
+from config import (
+    DEFAULT_VAE_OPTIONS,
+    CompileMode,
+    OffloadStrategy,
+    PipelineConfig,
+    VaeDecodeOptions,
+)
+from utils import save_image_task, vacuum_memory
+from vram import check_vram
+
+if TYPE_CHECKING:
+    from diffusers.pipelines.pipeline_utils import DiffusionPipeline
+    from PIL import Image
+
+logger = logging.getLogger(__name__)
+ENABLE_PROFILING = os.environ.get("DEBUG_PROFILE", "0") == "1"
+
+PipeT = TypeVar("PipeT", bound="DiffusionPipeline")
+PromptT = TypeVar("PromptT")
+LatentItem = tuple[int, str, torch.Tensor]
+
+
+@contextmanager
+def _resident(*modules: torch.nn.Module) -> Iterator[None]:
+    """仅用于手动卸载。阶段中断或部分加载失败时也要迁回 CPU。"""
+    try:
+        for module in modules:
+            module.to("cuda")
+        vacuum_memory()
+        yield
+    finally:
+        for module in modules:
+            module.to("cpu")
+        vacuum_memory()
+
+
+@contextmanager
+def _profile_sample() -> Iterator[None]:
+    with cProfile.Profile() as profile:
+        yield
+        torch.cuda.synchronize()
+    stream = io.StringIO()
+    pstats.Stats(profile, stream=stream).sort_stats("cumulative").print_stats(15)
+    logger.debug("\n=== Pipeline 性能分析 ===\n%s", stream.getvalue())
+
+
+class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
+    """只调度组件和任务。文本特征、采样参数及潜变量布局由具体模型解释。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pipe: PipeT | None = None
+
+    @property
+    def pipe(self) -> PipeT:
+        if self._pipe is None:
+            raise RuntimeError("管线尚未初始化或已关闭")
+        return self._pipe
+
+    @abstractmethod
+    def _load_pipeline(self, model_id: str) -> PipeT:
+        """在 CPU 加载并配置模型。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def _encode_prompt(self, text: str) -> PromptT:
+        """返回一条提示词的 CPU 特征。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def _sample(
+        self,
+        cfg: PipelineConfig,
+        prompt: PromptT,
+        generator: torch.Generator | None,
+        *,
+        latent: bool,
+    ) -> torch.Tensor | Image.Image:
+        """generator 为 None 时执行单步预热，正式采样使用传入的种子。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def _vae_batch_size(
+        self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
+    ) -> int:
+        """估算 ASYM 解码批量。"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
+        """将一批潜变量解码为 BCHW。"""
+        raise NotImplementedError
+
+    def init_pipeline(
+        self, model_id: str, strategy: OffloadStrategy, compile_mode: CompileMode
+    ) -> None:
+        self.close()
+        self.strategy = strategy
+        self.compile_mode = compile_mode
+        start = time.time()
+        logger.info(
+            "初始化 %s | 权重 %s | 卸载 %s | 编译 %s",
+            self.model_type.upper(),
+            model_id,
+            strategy.name,
+            compile_mode.name,
+        )
+        self._pipe = self._load_pipeline(model_id)
+        logger.debug("权重加载与模型配置完成 | 耗时 %.2fs", time.time() - start)
+        try:
+            self._configure_pipeline()
+        except BaseException:
+            self.close()
+            raise
+        logger.info("管线初始化完毕 | 总耗时 %.2fs", time.time() - start)
+
+    def _configure_pipeline(self) -> None:
+        pipe = self.pipe
+        check_vram(pipe.text_encoder, pipe.transformer, pipe.vae, self.strategy)
+        start = time.time()
+        if self.compile_mode == CompileMode.EXTREME:
+            pipe.transformer = torch.compile(
+                pipe.transformer, mode="reduce-overhead", fullgraph=False
+            )
+        elif self.compile_mode == CompileMode.DEFAULT:
+            pipe.transformer = torch.compile(
+                pipe.transformer, mode="default", fullgraph=False, dynamic=True
+            )
+
+        if self.compile_mode != CompileMode.NONE:
+            logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
+
+        start = time.time()
+        if self.strategy == OffloadStrategy.NONE:
+            pipe.to("cuda")
+        elif self.strategy == OffloadStrategy.MODULE:
+            pipe.enable_model_cpu_offload()
+        elif self.strategy == OffloadStrategy.SEQ:
+            pipe.enable_sequential_cpu_offload()
+        else:
+            pipe.to("cpu")
+        logger.debug("显存调度策略配置完成 | 耗时 %.2fs", time.time() - start)
+
+    def close(self) -> None:
+        pipe, self._pipe = self._pipe, None
+        if pipe is None:
+            return
+        try:
+            # SEQ 可能持有 meta 参数，不能在这里对整条管线调用 to("cpu")。
+            if self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+                remove_hooks: Callable[[], None] = pipe.remove_all_hooks
+                remove_hooks()
+                del remove_hooks  # 绑定方法也持有 pipe，回收前先解除引用。
+        finally:
+            del pipe
+            vacuum_memory()
+
+    def dispatch_pipeline(
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+    ) -> None:
+        if not isinstance(cfg.prompts, dict) or not cfg.prompts:
+            raise ValueError("prompts 参数必须为非空字典")
+        if vae_options.tiling:
+            self.pipe.vae.enable_tiling()
+        else:
+            self.pipe.vae.disable_tiling()
+        logger.debug("VAE 解码 | dtype=%s | tiling=%s", self.pipe.vae.dtype, vae_options.tiling)
+        start = time.time()
+        cfg.dump_toml(is_final=False)
+        try:
+            # Dynamo 在首次调用和重编译时追踪，预热与正式采样都需要此设置。
+            float_config = (
+                torch._dynamo.config.patch(specialize_float=True)
+                if self.compile_mode == CompileMode.DEFAULT
+                else nullcontext()
+            )
+            with float_config:
+                self._run(cfg, vae_options)
+            logger.info("管线执行完毕 | 总耗时 %.2fs", time.time() - start)
+        finally:
+            if cfg._executed_seeds:
+                path = cfg.dump_toml(is_final=True)
+                if path is not None:
+                    logger.info("运行配置已归档至 %s", path)
+
+    def _run(self, cfg: PipelineConfig, options: VaeDecodeOptions) -> None:
+        pipe = self.pipe
+        manual = self.strategy in (OffloadStrategy.TEXT, OffloadStrategy.ASYM)
+        asym = self.strategy == OffloadStrategy.ASYM
+        logger.info("阶段一: 提取文本特征")
+        start = time.time()
+        # 保留编码器注册。预热和采样均复用已编码的特征。
+        encoder_stage = _resident(pipe.text_encoder) if manual else nullcontext()
+        with encoder_stage, torch.no_grad():
+            prompts = [(key, self._encode_prompt(text)) for key, text in cfg.prompts.items()]
+        if not manual:
+            vacuum_memory()
+        logger.info("文本特征提取完成 | 耗时 %.2fs", time.time() - start)
+
+        # Accelerate 管理 MODULE/SEQ，不能在这两条路径手动迁移组件。
+        logger.info("阶段二: 启动推理循环 (%s)", self.strategy.name)
+        if asym:
+            stage = _resident(pipe.transformer)
+        elif self.strategy == OffloadStrategy.TEXT:
+            stage = _resident(pipe.transformer, pipe.vae)
+        else:
+            stage = nullcontext()
+        with stage:
+            items = self._run_sampling(cfg, prompts, asym)
+            del prompts
+        if not manual:
+            vacuum_memory()
+
+        if items:
+            logger.info("阶段三: Transformer 已卸载，加载 VAE")
+            with _resident(pipe.vae):
+                self._decode_and_save(cfg, options, items)
+
+    def _run_sampling(
+        self, cfg: PipelineConfig, prompts: list[tuple[str, PromptT]], asym: bool
+    ) -> list[LatentItem]:
+        start = time.time()
+        for key, prompt in prompts:
+            self._sample(cfg, prompt, None, latent=True)
+            logger.debug("[%s] 单步预热完成", key)
+        vacuum_memory()
+        logger.info("管线预热与资源预分配完成 | 耗时 %.2fs", time.time() - start)
+
+        items: list[LatentItem] = []
+        for i in range(cfg.count):
+            seed = (
+                cfg.seeds[i]
+                if isinstance(cfg.seeds, list) and i < len(cfg.seeds)
+                else round(time.time() * 1000)
+            )
+            generator = torch.Generator(device="cpu")
+            logger.info("[迭代 %d/%d] 设定随机种子: %d", i + 1, cfg.count, seed)
+            for key, prompt in prompts:
+                start = time.time()
+                # 同一轮的所有提示词使用相同的初始噪声。
+                generator.manual_seed(seed)
+                with _profile_sample() if asym and ENABLE_PROFILING else nullcontext():
+                    result = self._sample(cfg, prompt, generator, latent=asym)
+                if asym:
+                    assert isinstance(result, torch.Tensor)
+                    items.append((seed, key, result.to(device="cpu", copy=True)))
+                    logger.debug("[%s] 潜变量已缓冲 | 耗时 %.2fs", key, time.time() - start)
+                else:
+                    assert not isinstance(result, torch.Tensor)
+                    name = cfg.format_filename(seed, key)
+                    result.save(cfg.outdir / name)
+                    logger.info("%s 保存完成 | 耗时 %.2fs", name, time.time() - start)
+                del result
+        return items
+
+    def _decode_and_save(
+        self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
+    ) -> None:
+        count = len(items)
+        batch_size = 1
+        if options.parallel and count > 1:
+            batch_size = self._vae_batch_size(count, items[0][2], cfg, options.tiling)
+        logger.info("阶段四: VAE 解码与保存 | batch_size = %d", batch_size)
+        futures: list[Future[None]] = []
+        workers = min(os.cpu_count() or 1, count)
+        with ThreadPoolExecutor(max_workers=workers) as pool, torch.inference_mode():
+            for i in range(0, count, batch_size):
+                start = time.time()
+                batch = items[i : i + batch_size]
+                z = torch.cat([item[2] for item in batch], dim=0).to(
+                    device="cuda", dtype=self.pipe.vae.dtype, non_blocking=True
+                )
+                pixels = self._decode_latents(z, cfg)
+                images = cast(
+                    "list[Image.Image]",
+                    self.pipe.image_processor.postprocess(pixels, output_type="pil"),
+                )
+                del z, pixels
+                torch.cuda.synchronize()
+                logger.debug(
+                    "VAE 批次 %d 完成 | 耗时 %.2fs", i // batch_size + 1, time.time() - start
+                )
+                for (seed, key, _), image in zip(batch, images, strict=True):
+                    # format_filename 会写入实际种子，在主线程按生成顺序调用。
+                    path = cfg.outdir / cfg.format_filename(seed, key)
+                    futures.append(pool.submit(save_image_task, image, path))
+        for future in futures:
+            future.result()

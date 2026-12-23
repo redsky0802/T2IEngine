@@ -1,0 +1,210 @@
+"""无需显卡或下载权重，验证调度顺序、ZIT 采样参数和管线生命周期。"""
+
+import sys
+import tomllib
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
+
+import torch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+try:
+    import pipeline
+    from base import BasePipeline
+    from config import (
+        CompileMode,
+        ModelType,
+        OffloadStrategy,
+        PipelineConfig,
+        VaeDecodeOptions,
+    )
+    from main import PipelineSession
+    from zit import ZitPipeline
+finally:
+    sys.path.pop(0)
+
+
+def _on_cpu(tensor: torch.Tensor, **kwargs: object) -> torch.Tensor:
+    """测试期间仅模拟设备拷贝，使用真实的张量拼接、反归一化和 PNG 保存。"""
+    return tensor.clone()
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = PipelineConfig(
+            outdir=Path(tmp.name),
+            prompts={"a": "one", "b": "two"},
+            count=2,
+            seeds=[73, 42],
+            steps=8,
+        )
+        self.enterContext(patch.object(pipeline, "vacuum_memory"))
+        self.enterContext(patch.object(pipeline, "check_vram"))
+        self.enterContext(patch.object(torch.cuda, "synchronize"))
+        self.enterContext(patch.object(torch.Tensor, "to", new=_on_cpu))
+
+    def model(self, strategy: OffloadStrategy) -> tuple[ZitPipeline, MagicMock]:
+        engine = BasePipeline.create(ModelType.ZIT)
+        assert isinstance(engine, ZitPipeline)
+        pipe = MagicMock()
+        pipe._encode_prompt.return_value = [torch.zeros(1)]
+        pipe.transformer.dtype = pipe.vae.dtype = torch.bfloat16
+        pipe.vae.config.scaling_factor = 2.0
+        pipe.vae.config.shift_factor = 1.0
+        pipe.vae.decode.side_effect = lambda z, **kw: (z,)
+        pipe.image_processor.postprocess.side_effect = lambda z, **kw: [
+            Image.new("L", (1, 1), int(value.item())) for value in z
+        ]
+
+        def sample(
+            *, output_type: str, generator: torch.Generator | None, **kw: object
+        ) -> SimpleNamespace:
+            seed = 0 if generator is None else generator.initial_seed()
+            if output_type == "latent":
+                return SimpleNamespace(images=torch.full((1, 1, 1, 1), float(seed)))
+            return SimpleNamespace(images=[Image.new("L", (1, 1), seed)])
+
+        pipe.side_effect = sample
+        with patch.object(engine, "_load_pipeline", return_value=pipe):
+            engine.init_pipeline("local", strategy, CompileMode.NONE)
+        self.addCleanup(engine.close)
+        return engine, pipe
+
+    def test_sampling_and_archive(self) -> None:
+        for strategy in OffloadStrategy:
+            with self.subTest(strategy=strategy):
+                engine, pipe = self.model(strategy)
+                asym = strategy == OffloadStrategy.ASYM
+                with (
+                    patch.object(engine, "_prepare_rope_cache") as rope,
+                    patch.object(engine, "_vae_batch_size", return_value=3) as budget,
+                ):
+                    engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(parallel=True, tiling=True))
+                self.assertEqual(pipe._encode_prompt.call_count, 2)
+                self.assertEqual(rope.call_count, 2)
+                pipe.vae.enable_tiling.assert_called_once()
+                args = [item.kwargs for item in pipe.call_args_list]
+                self.assertEqual([x["num_inference_steps"] for x in args], [1, 1, 9, 9, 9, 9])
+                self.assertTrue(all(x["guidance_scale"] == 0.0 for x in args))
+                self.assertEqual(
+                    [x["output_type"] for x in args],
+                    ["latent"] * 2 + ["latent" if asym else "pil"] * 4,
+                )
+                self.assertEqual(budget.call_count, int(asym))
+                if asym:
+                    self.assertEqual(
+                        [c.args[0].shape[0] for c in pipe.vae.decode.call_args_list], [3, 1]
+                    )
+                for seed in self.cfg.seeds:
+                    for key in self.cfg.prompts:
+                        path = self.cfg.outdir / f"zit-{seed}-{key}.png"
+                        with Image.open(path) as image:
+                            self.assertEqual(
+                                image.getpixel((0, 0)), int(seed / 2 + 1) if asym else seed
+                            )
+                        path.unlink()
+                with (self.cfg.outdir / "zit.toml").open("rb") as file:
+                    self.assertEqual(tomllib.load(file)["generation"]["seeds"], self.cfg.seeds)
+                engine.close()
+                engine.close()
+                self.assertEqual(
+                    pipe.remove_all_hooks.call_count,
+                    int(strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ)),
+                )
+                with self.assertRaises(RuntimeError):
+                    _ = engine.pipe
+
+    def test_interrupt_during_manual_offload(self) -> None:
+        for strategy in (OffloadStrategy.TEXT, OffloadStrategy.ASYM):
+            with self.subTest(strategy=strategy):
+                engine, pipe = self.model(strategy)
+                pipe._encode_prompt.side_effect = KeyboardInterrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    engine.dispatch_pipeline(self.cfg)
+                self.assertEqual(pipe.text_encoder.to.call_args_list, [call("cuda"), call("cpu")])
+                pipe._encode_prompt.side_effect = None
+                pipe.side_effect = KeyboardInterrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    engine.dispatch_pipeline(self.cfg)
+                self.assertEqual(pipe.transformer.to.call_args_list, [call("cuda"), call("cpu")])
+                if strategy == OffloadStrategy.TEXT:
+                    self.assertEqual(pipe.vae.to.call_args_list, [call("cuda"), call("cpu")])
+                else:
+                    pipe.vae.to.assert_not_called()
+
+    def test_partial_archive_and_custom_steps(self) -> None:
+        engine, pipe = self.model(OffloadStrategy.TEXT)
+        self.cfg.steps = 4
+        self.cfg.seeds = []
+        # 两次预热，第一张成功，第二张中断。归档应回填实际使用的时间戳种子。
+        result = SimpleNamespace(images=[Image.new("L", (1, 1))])
+        pipe.side_effect = [result, result, result, KeyboardInterrupt]
+        with (
+            patch.object(engine, "_prepare_rope_cache"),
+            patch.object(pipeline, "time", SimpleNamespace(time=lambda: 0.073)),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            engine.dispatch_pipeline(self.cfg)
+        steps = [c.kwargs["num_inference_steps"] for c in pipe.call_args_list]
+        self.assertEqual(steps, [1, 1, 5, 5])
+        self.assertTrue((self.cfg.outdir / "zit-73-a.png").is_file())
+        self.assertFalse((self.cfg.outdir / "zit-73-b.png").exists())
+        with (self.cfg.outdir / "zit.toml").open("rb") as file:
+            self.assertEqual(tomllib.load(file)["generation"]["seeds"], [73])
+
+    def test_asym_decode_failure_unloads_vae(self) -> None:
+        engine, pipe = self.model(OffloadStrategy.ASYM)
+        pipe.vae.decode.side_effect = RuntimeError("decode failed")
+        with (
+            patch.object(engine, "_prepare_rope_cache"),
+            self.assertRaisesRegex(RuntimeError, "decode failed"),
+        ):
+            engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(parallel=False))
+        for module in (pipe.text_encoder, pipe.transformer, pipe.vae):
+            self.assertEqual(module.to.call_args_list, [call("cuda"), call("cpu")])
+        self.assertFalse(self.cfg._executed_seeds)
+
+    def test_preflight_before_compile_or_transfer(self) -> None:
+        engine = ZitPipeline()
+        pipe = MagicMock()
+        with (
+            patch.object(engine, "_load_pipeline", return_value=pipe),
+            patch.object(pipeline, "check_vram", side_effect=MemoryError),
+            patch.object(torch, "compile") as compile_model,
+            self.assertRaises(MemoryError),
+        ):
+            engine.init_pipeline("local", OffloadStrategy.ASYM, CompileMode.DEFAULT)
+        compile_model.assert_not_called()
+        pipe.to.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            _ = engine.pipe
+
+    def test_session_reuse_change_and_failure(self) -> None:
+        session = PipelineSession()
+        first, failed, last = MagicMock(), MagicMock(), MagicMock()
+        failed.init_pipeline.side_effect = MemoryError
+        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions())
+        with patch.object(BasePipeline, "create", side_effect=[first, failed, last]) as create:
+            session.run(self.cfg, *args)
+            self.cfg.width = 768
+            session.run(self.cfg, *args)
+            self.assertEqual(first.dispatch_pipeline.call_count, 2)
+            first.close.assert_not_called()
+            self.cfg.model_id = "other"
+            with self.assertRaises(MemoryError):
+                session.run(self.cfg, *args)
+            first.close.assert_called_once()
+            failed.close.assert_called_once()
+            self.cfg.model_id = PipelineConfig().model_id
+            session.run(self.cfg, *args)
+            self.assertEqual(create.call_count, 3)
+            last.dispatch_pipeline.assert_called_once()
+            session.close()
+            session.close()
+            last.close.assert_called_once()

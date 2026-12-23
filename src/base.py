@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
@@ -13,21 +12,18 @@ from config import (
     VaeDecodeOptions,
 )
 
-# 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
-logger: logging.Logger = logging.getLogger(__name__)
-
 
 class BasePipeline(ABC):
     """T2I 推理管线抽象基类与子类注册表"""
 
+    model_type: ClassVar[ModelType]
     _REGISTRY: ClassVar[dict[ModelType, type[BasePipeline]]] = {}
 
-    def __init_subclass__(
-        cls, model_type: ModelType | None = None, **kwargs: Any
-    ) -> None:
+    def __init_subclass__(cls, model_type: ModelType | None = None, **kwargs: Any) -> None:
         """在子类定义时自动将其注册到对应的 ModelType 枚举键下"""
         super().__init_subclass__(**kwargs)
         if model_type is not None:
+            cls.model_type = model_type
             cls._REGISTRY[model_type] = cls
 
     @classmethod
@@ -39,8 +35,8 @@ class BasePipeline(ABC):
         return target_cls()
 
     def __init__(self) -> None:
-        self.pipe: Any = None
-        self.strategy: OffloadStrategy = OffloadStrategy.ASYM
+        self.strategy = OffloadStrategy.ASYM
+        self.compile_mode = CompileMode.NONE
 
     @abstractmethod
     def init_pipeline(
@@ -57,4 +53,9 @@ class BasePipeline(ABC):
         self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
     ) -> None:
         """根据当前配置与卸载策略分发推理任务"""
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> None:
+        """释放管线资源，重复调用应当安全。"""
         raise NotImplementedError

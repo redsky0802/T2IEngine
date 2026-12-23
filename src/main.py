@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 import sys
+from dataclasses import dataclass
+
 from PIL import Image
-from typing import Any
 
 import zit  # noqa: F401  # 触发 ZitPipeline 子类注册
 from base import BasePipeline
@@ -18,7 +19,7 @@ from config import (
     prompt_runtime_env,
 )
 from logger import setup_pipeline_logger
-from utils import lock_glibc_allocator, vacuum_memory
+from utils import lock_glibc_allocator
 
 # 获得当前模块独立的 Logger 实例
 logger: logging.Logger = logging.getLogger(__name__)
@@ -50,52 +51,50 @@ def display_runtime_status(
     print("=" * 55 + "\n")
 
 
-def refresh_pipeline(
-    pipe: BasePipeline | None,
-    current_state: dict[str, Any],
-    target_state: dict[str, Any],
-) -> tuple[BasePipeline, dict[str, Any]]:
-    """
-    统一的管线生命周期管理器:
-    对比当前状态与目标状态，自动执行按需销毁与延迟加载，返回就绪的管线实例与最新状态
-    """
-    # 1. 状态差分与旧实例销毁
-    if pipe is not None and current_state != target_state:
-        logger.info("检测到管线配置变更:")
-        for key, new_val in target_state.items():
-            old_val = current_state.get(key)
-            if old_val != new_val:
-                old_str = (
-                    getattr(old_val, "name", str(old_val))
-                    if old_val is not None
-                    else "None"
-                )
-                new_str = (
-                    getattr(new_val, "name", str(new_val))
-                    if new_val is not None
-                    else "None"
-                )
-                logger.info(f"  - {key}: {old_str} -> {new_str}")
+@dataclass(frozen=True, slots=True)
+class PipelineKey:
+    """只有影响加载的选项参与缓存，提示词、分辨率和 VAE 选项逐次派发。"""
 
-        logger.info("销毁旧管线实例并回收显存")
-        del pipe
-        pipe = None
-        vacuum_memory()
-    elif pipe is not None and current_state == target_state:
-        # 命中缓存复用
-        logger.info("管线配置未变更，直接复用当前管线实例")
+    model_type: ModelType
+    model_id: str
+    strategy: OffloadStrategy
+    compile_mode: CompileMode
 
-    # 2. 延迟加载与状态覆写
-    if pipe is None:
-        pipe = BasePipeline.create(target_state["model_type"])
-        pipe.init_pipeline(
-            str(target_state["model_id"]),
-            target_state["strategy"],
-            target_state["compile_mode"],
-        )
-        current_state = target_state.copy()
 
-    return pipe, current_state
+class PipelineSession:
+    """CLI 和交互模式共用的单实例缓存。"""
+
+    def __init__(self) -> None:
+        self._key: PipelineKey | None = None
+        self._pipe: BasePipeline | None = None
+
+    def close(self) -> None:
+        pipe, self._pipe = self._pipe, None
+        self._key = None
+        if pipe is not None:
+            pipe.close()
+
+    def run(
+        self,
+        cfg: PipelineConfig,
+        strategy: OffloadStrategy,
+        compile_mode: CompileMode,
+        vae_options: VaeDecodeOptions,
+    ) -> None:
+        key = PipelineKey(cfg.model_type, cfg.model_id, strategy, compile_mode)
+        if self._pipe is None or self._key != key:
+            # 在新实例的显存预检前释放旧权重。加载失败时不能命中旧缓存。
+            self.close()
+            self._pipe = BasePipeline.create(cfg.model_type)
+            try:
+                self._pipe.init_pipeline(cfg.model_id, strategy, compile_mode)
+            except BaseException:
+                self.close()
+                raise
+            self._key = key
+        else:
+            logger.info("管线配置未变更，直接复用当前管线实例")
+        self._pipe.dispatch_pipeline(cfg, vae_options)
 
 
 def main() -> None:
@@ -112,132 +111,68 @@ def main() -> None:
     if not init_ok or cfg is None:
         sys.exit(1)
 
-    # 初始状态为空，将实例化推迟到首次 dispatch 时进行
-    pipe: BasePipeline | None = None
-
-    if not is_interactive:
-        # ---------------- CLI 批处理模式 ----------------
-        display_runtime_status(
-            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
-        )
-
-        if not cfg.prepare_outdir():
-            sys.exit(1)
-
-        if pipe is None:
-            pipe = BasePipeline.create(cfg.model_type)
-            pipe.init_pipeline(cfg.model_id, strategy, compile_mode)
-
-        pipe.dispatch_pipeline(cfg, vae_options)
-        logger.info("批处理任务完成，系统安全退出")
-        sys.exit(0)
-    else:
-        # ---------------- 交互式推理终端 ----------------
-        display_runtime_status(
-            is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
-        )
-
-        cur_cfg_name: str = cfg_name
-        current_state: dict[str, Any] = {}  # 运行时状态指示器
+    session = PipelineSession()
+    display_runtime_status(
+        is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
+    )
+    try:
+        if not is_interactive:
+            if not cfg.prepare_outdir():
+                sys.exit(1)
+            session.run(cfg, strategy, compile_mode, vae_options)
+            logger.info("批处理任务完成，系统安全退出")
+            return
 
         while True:
             try:
                 print("-" * 55)
-                # 规避 TTY 宽字符退格计算错误，采用换行空白输入
                 print(
-                    f"输入指令 ['r': 运行 '{cur_cfg_name}', 'i': 参数, 'e': 环境, 或直接输入新的配置路径]:"
+                    f"输入指令 ['r': 运行 '{cfg_name}', 'i': 参数, 'e': 环境, 或直接输入新的配置路径]:"
                 )
-                user_choice: str = input().strip()
-
-                if not user_choice:
+                choice = input().strip()
+                command = choice.lower()
+                if not choice:
                     continue
-
-                if user_choice.lower() in ("q", "quit", "exit"):
+                if command in ("q", "quit", "exit"):
                     logger.info("收到退出指令，系统安全退出")
-                    sys.exit(0)
-
-                # --- 分支 0: 环境设置模式 ---
-                if user_choice.lower() == "e":
+                    return
+                if command == "e":
                     strategy, compile_mode, vae_options = prompt_runtime_env(
                         cfg, strategy, compile_mode, vae_options
                     )
-                    # 更新后刷新状态 UI，返回主循环等待派发
                     display_runtime_status(
-                        is_interactive,
-                        cur_cfg_name,
-                        cfg.model_type,
-                        strategy,
-                        compile_mode,
-                        vae_options,
+                        True, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
                     )
                     continue
-
-                # --- 分支 1: 手工微调模式 ---
-                elif user_choice.lower() == "i":
+                if command == "i":
                     if not cfg.prompt_generation_params():
                         continue
-
-                    if not cfg.prepare_outdir():
-                        continue
-
-                    # 统一构建目标状态与管线调度
-                    target_state = {
-                        "model_type": cfg.model_type,
-                        "model_id": cfg.model_id,
-                        "strategy": strategy,
-                        "compile_mode": compile_mode,
-                    }
-                    pipe, current_state = refresh_pipeline(
-                        pipe, current_state, target_state
-                    )
-
-                    pipe.dispatch_pipeline(cfg, vae_options)
-
-                # --- 分支 2: 配置文件复用模式 ---
                 else:
-                    if user_choice.lower() != "r":
-                        cur_cfg_name = user_choice
-
-                    loaded_cfg, loaded_ok = load_config(cur_cfg_name)
+                    if command != "r":
+                        cfg_name = choice
+                    loaded_cfg, loaded_ok = load_config(cfg_name)
                     if not loaded_ok:
                         continue
-
                     cfg = loaded_cfg
 
-                    if not cfg.prepare_outdir():
-                        continue
-
-                    target_state = {
-                        "model_type": cfg.model_type,
-                        "model_id": cfg.model_id,
-                        "strategy": strategy,
-                        "compile_mode": compile_mode,
-                    }
-
-                    pipe, current_state = refresh_pipeline(
-                        pipe, current_state, target_state
-                    )
-
-                    pipe.dispatch_pipeline(cfg, vae_options)
-
+                if cfg.prepare_outdir():
+                    session.run(cfg, strategy, compile_mode, vae_options)
             except EOFError:
-                # 响应 Unix 终端原生的 Ctrl-D 终止符
                 print()
                 logger.info("收到 EOF 信号，系统安全退出")
-                sys.exit(0)
-
+                return
             except KeyboardInterrupt:
                 print()
                 logger.warning("捕捉到中断信号，当前任务已终止")
-
-                if pipe is not None:
-                    logger.info("销毁当前管线实例以清理显存碎片")
-                    del pipe
-                    pipe = None
-
-                current_state = {}
-                vacuum_memory()
+            else:
                 continue
+            # 退出 except 后，中断回溯不再持有模型及生成中的张量。
+            session.close()
+    except MemoryError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":
