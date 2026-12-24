@@ -128,6 +128,7 @@ class LoraTests(unittest.TestCase):
             patch.object(ZitPipeline, "_run"),
             patch("pipeline.check_vram", new=steps.preflight),
             patch("lora._load_one", new=steps.inject),
+            patch("pipeline.CompiledLoraScales", new=steps.scales),
         ):
             args = OffloadStrategy.MODULE, CompileMode.DEFAULT, VaeDecodeOptions()
             self.session.run(cfg, *args)
@@ -136,16 +137,23 @@ class LoraTests(unittest.TestCase):
                 "inject",
                 "pipe.set_adapters",
                 "preflight",
+                "scales",
                 "pipe.enable_model_cpu_offload",
                 "pipe.transformer.compile",
             ]
             self.assertEqual([c for c in calls if c in events], events)
+            steps.scales.assert_called_once_with(
+                pipe.transformer, verify_loras(cfg.loras), device="cuda"
+            )
             cfg.loras = (replace(cfg.loras[0], weight=0.25),)
-            pipe.set_adapters.side_effect = RuntimeError("adapter failure")
+            update = steps.scales.return_value.update
+            update.side_effect = RuntimeError("adapter failure")
             with self.assertRaisesRegex(LoraError, "adapter failure"):
                 self.session.run(cfg, *args)
+            update.assert_called_once_with([0.25])
+            pipe.set_adapters.assert_called_once()
             pipe.remove_all_hooks.assert_called_once()
-            pipe.set_adapters.side_effect = None
+            update.side_effect = None
             self.session.run(cfg, *args)
             self.assertEqual(load.call_count, 2)
 

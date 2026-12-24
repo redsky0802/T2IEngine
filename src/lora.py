@@ -196,12 +196,50 @@ def _load_one(pipe: Any, spec: LoraSpec, name: str) -> None:
     logger.info("已加载 LoRA %s | %d 层 | SHA-256 %s", spec.path, len(targets), spec.sha256)
 
 
-def set_lora_weights(pipe: Any, specs: tuple[LoraSpec, ...]) -> None:
-    names = [f"lora_{i}" for i in range(len(specs))]
+class CompiledLoraScales:
+    """每个适配器按层的单位缩放系数共享零维张量，不持有模型引用。"""
+
+    def __init__(self, dit: Any, specs: tuple[LoraSpec, ...], *, device: str) -> None:
+        import torch
+
+        self._groups: tuple[dict[float, torch.Tensor], ...] = tuple({} for _ in specs)
+        indices = {f"lora_{i}": i for i in range(len(specs))}
+        try:
+            for layer in dit.modules():
+                for name in getattr(layer, "lora_A", ()):
+                    i = indices[name]
+                    # 让 PEFT 处理每层的 alpha/rank。初始强度可能为零，不能反除。
+                    layer.set_scale(name, 1.0)
+                    unit = layer.scaling[name]
+                    group = self._groups[i]
+                    if unit not in group:
+                        group[unit] = torch.full(
+                            (), unit * specs[i].weight, dtype=torch.float32, device=device
+                        )
+                    layer.scaling[name] = group[unit]
+        except Exception as exc:
+            raise LoraError(f"初始化 LoRA 缩放系数失败，{exc}") from exc
+        if not all(self._groups):
+            raise LoraError("未找到已加载的 LoRA 缩放系数")
+
+    def update(self, weights: list[float]) -> None:
+        # 保持张量地址和共享关系不变，避免 Dynamo 将强度作为 Python 常量特化。
+        for group, weight in zip(self._groups, weights, strict=True):
+            for unit, value in group.items():
+                value.fill_(unit * weight)
+
+
+def set_lora_weights(
+    pipe: Any, specs: tuple[LoraSpec, ...], scales: CompiledLoraScales | None = None
+) -> None:
     weights = [spec.weight for spec in specs]
     try:
-        pipe.set_adapters(names, adapter_weights=weights)
-        pipe.transformer.eval().requires_grad_(False)
+        if scales is None:
+            names = [f"lora_{i}" for i in range(len(specs))]
+            pipe.set_adapters(names, adapter_weights=weights)
+            pipe.transformer.eval().requires_grad_(False)
+        else:
+            scales.update(weights)
     except Exception as exc:
         raise LoraError(f"设置 LoRA 强度失败，{exc}") from exc
     logger.info("LoRA 强度（按配置顺序）%s", weights)

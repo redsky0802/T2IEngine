@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import torch
 from diffusers.models.transformers.transformer_z_image import ZImageTransformer2DModel
@@ -19,7 +20,7 @@ from tests.test_models import tiny_k2t
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 try:
-    from lora import LoraSpec, load_loras, set_lora_weights
+    from lora import CompiledLoraScales, LoraSpec, load_loras, set_lora_weights
 finally:
     sys.path.pop(0)
 
@@ -46,6 +47,55 @@ class LoraModelTests(unittest.TestCase):
         path.parent.mkdir()
         save_file(tensors, path)
         return LoraSpec(path=str(path), weight=weight)
+
+    def test_compiled_scale_groups(self) -> None:
+        from peft import LoraConfig, inject_adapter_in_model
+
+        # 同一适配器的不同目标层可以有不同的归一化系数。
+        layers = torch.nn.Sequential(*(torch.nn.Linear(4, 4) for _ in range(3)))
+        config = LoraConfig(
+            target_modules=["0", "1", "2"],
+            r=4,
+            lora_alpha=1,
+            alpha_pattern={"1": 2},
+            use_rslora=True,
+        )
+        dit: Any = inject_adapter_in_model(config, layers, adapter_name="lora_0")
+        scales = CompiledLoraScales(dit, (LoraSpec("a", weight=-0.5),), device="cpu")
+        a, b, c = (layer.scaling["lora_0"] for layer in dit)
+        self.assertIs(a, c)
+        self.assertIsNot(a, b)
+        self.assertEqual((float(a), float(b)), (-0.25, -0.5))
+        scales.update([0.75])
+        self.assertEqual((float(a), float(b)), (0.375, 0.75))
+
+    def check_compiled_weights(
+        self, pipe: Any, layer: Any, x: torch.Tensor, a: LoraSpec, b: LoraSpec
+    ) -> None:
+        from torch._dynamo.testing import CompileCounter
+
+        # 先由原始 PEFT 路径给出参考值。两支都从零开始，随后独立调节并恢复。
+        weights = [(0.0, 0.0), (0.75, 0.0), (0.75, -0.25), (0.0, 0.3), (0.0, 0.0)]
+        cases = [(replace(a, weight=u), replace(b, weight=v)) for u, v in weights]
+        expected = []
+        for specs in cases:
+            set_lora_weights(pipe, specs)
+            expected.append(layer(x))
+        self.assertFalse(torch.equal(expected[0], expected[1]))
+        self.assertFalse(torch.equal(expected[1], expected[2]))
+        scales = CompiledLoraScales(pipe.transformer, cases[0], device="cpu")
+        initial = dict(layer.scaling)
+        self.assertIsNot(initial["lora_0"], initial["lora_1"])
+        counter = CompileCounter()
+        layer.compile(backend=counter, fullgraph=True, dynamic=True)
+        with torch._dynamo.config.patch(specialize_float=True):
+            for specs, ref in zip(cases, expected, strict=True):
+                set_lora_weights(pipe, specs, scales)
+                for name, value in initial.items():
+                    self.assertIs(layer.scaling[name], value)
+                    self.assertEqual(value.ndim, 0)
+                self.assertTrue(torch.equal(layer(x), ref))
+                self.assertEqual(counter.frame_count, 1)
 
     @torch.no_grad()
     def test_zit_same_filename(self) -> None:
@@ -86,6 +136,7 @@ class LoraModelTests(unittest.TestCase):
         self.assertTrue(torch.equal(dit.get_submodule(layer)(x), expected))
         set_lora_weights(pipe, tuple(replace(s, weight=0.0) for s in specs))
         self.assertTrue(torch.equal(dit.get_submodule(layer)(x), base))
+        self.check_compiled_weights(pipe, dit.get_submodule(layer), x, *specs)
 
     @torch.no_grad()
     def test_k2t_native_and_scaled(self) -> None:
@@ -135,6 +186,9 @@ class LoraModelTests(unittest.TestCase):
                 self.assertFalse(torch.equal(first, base))
                 set_lora_weights(pipe, (replace(a, weight=0.0), replace(b, weight=0.0)))
                 self.assertTrue(torch.equal(dit(*args, return_dict=False)[0], base))
+                self.check_compiled_weights(
+                    pipe, dit.transformer_blocks[0].attn.to_q, torch.randn(3, 16, dtype=BF16), a, b
+                )
                 self.assertTrue(torch.equal(q.weight.view(torch.uint8), original))
                 if folder == out:
                     assert isinstance(q, ScaledLinear) and scale is not None

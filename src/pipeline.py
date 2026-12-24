@@ -26,6 +26,7 @@ from config import (
     VaeDecodeOptions,
 )
 from lora import (
+    CompiledLoraScales,
     LoraError,
     LoraSpec,
     load_loras,
@@ -79,6 +80,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         super().__init__()
         self._pipe: PipeT | None = None
         self._loras: tuple[LoraSpec, ...] = ()
+        self._lora_scales: CompiledLoraScales | None = None
 
     @property
     def pipe(self) -> PipeT:
@@ -152,6 +154,9 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def _configure_pipeline(self) -> None:
         pipe = self.pipe
         check_vram(pipe.text_encoder, pipe.transformer, pipe.vae, self.strategy)
+        if self._loras and self.compile_mode != CompileMode.NONE:
+            # PEFT 的 scaling 是普通字典，不随 .to() 或卸载钩子迁移。标量留在推理设备上。
+            self._lora_scales = CompiledLoraScales(pipe.transformer, self._loras, device="cuda")
 
         start = time.time()
         if self.strategy == OffloadStrategy.NONE:
@@ -185,6 +190,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None
         self._loras = ()
+        self._lora_scales = None
         if pipe is None:
             return
         try:
@@ -203,7 +209,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             if lora_key(checked) != lora_key(self._loras):
                 raise LoraError("LoRA 文件已变化，请重新初始化管线")
             if checked != self._loras:
-                set_lora_weights(self.pipe, checked)
+                set_lora_weights(self.pipe, checked, self._lora_scales)
                 self._loras = checked
             # 归档用实际摘要，不把未指定摘要的输入配置锁定到这次加载的文件。
             cfg = copy(cfg)
