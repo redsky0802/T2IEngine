@@ -307,6 +307,15 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
                 del result
         return items
 
+    def _decode_batch(self, batch: list[LatentItem], cfg: PipelineConfig) -> list[Image.Image]:
+        z = torch.cat([item[2] for item in batch], dim=0).to(
+            device="cuda", dtype=self.pipe.vae.dtype, non_blocking=True
+        )
+        pixels = self._decode_latents(z, cfg)
+        images = self.pipe.image_processor.postprocess(pixels, output_type="pil")
+        torch.cuda.synchronize()
+        return cast("list[Image.Image]", images)
+
     def _decode_and_save(
         self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
     ) -> None:
@@ -318,21 +327,31 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         futures: list[Future[None]] = []
         workers = min(os.cpu_count() or 1, count)
         with ThreadPoolExecutor(max_workers=workers) as pool, torch.inference_mode():
-            for i in range(0, count, batch_size):
+            offset = 0
+            batch_no = 0
+            while offset < count:
                 start = time.time()
-                batch = items[i : i + batch_size]
-                z = torch.cat([item[2] for item in batch], dim=0).to(
-                    device="cuda", dtype=self.pipe.vae.dtype, non_blocking=True
-                )
-                pixels = self._decode_latents(z, cfg)
-                images = cast(
-                    "list[Image.Image]",
-                    self.pipe.image_processor.postprocess(pixels, output_type="pil"),
-                )
-                del z, pixels
-                torch.cuda.synchronize()
+                batch = items[offset : offset + batch_size]
+                try:
+                    images = self._decode_batch(batch, cfg)
+                except torch.cuda.OutOfMemoryError:
+                    if len(batch) == 1:
+                        raise
+                    images = None
+                if images is None:
+                    # 离开 except 后回溯才会释放失败批次的张量。仅重试未保存的潜变量。
+                    batch_size = len(batch) // 2
+                    logger.warning("VAE 解码 %d 张显存不足，改用 %d 张重试", len(batch), batch_size)
+                    vacuum_memory()
+                    continue
+
+                offset += len(batch)
+                batch_no += 1
                 logger.debug(
-                    "VAE 批次 %d 完成 | 耗时 %.2fs", i // batch_size + 1, time.time() - start
+                    "VAE 批次 %d 完成 | %d 张 | 耗时 %.2fs",
+                    batch_no,
+                    len(batch),
+                    time.time() - start,
                 )
                 for (seed, key, _), image in zip(batch, images, strict=True):
                     # format_filename 会写入实际种子，在主线程按生成顺序调用。

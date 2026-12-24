@@ -28,6 +28,37 @@ finally:
 
 
 class K2TTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_vae_batch_across_tile_boundary(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.default_generator.manual_seed(17)
+        root = Path(tmp.name) / "model"
+        tiny_k2t(root)
+        engine = K2TPipeline()
+        with patch("pipeline.check_vram"):
+            engine.init_pipeline(str(root), OffloadStrategy.ASYM, CompileMode.NONE)
+        self.enterContext(patch("pipeline.vacuum_memory"))
+        self.addCleanup(engine.close)
+        vae = engine.pipe.vae
+        self.assertFalse(vae.use_slicing)
+        self.assertFalse(vae.use_tiling)
+        self.assertEqual((vae.tile_sample_min_height, vae.tile_sample_min_width), (512, 512))
+        self.assertEqual((vae.tile_sample_stride_height, vae.tile_sample_stride_width), (384, 384))
+        cfg = PipelineConfig(width=527, height=63)
+        z = torch.randn(2, 33 * 4, 64, dtype=vae.dtype)
+        for tiled in (True, False):
+            with self.subTest(tiled=tiled):
+                if tiled:
+                    vae.enable_tiling()
+                else:
+                    vae.disable_tiling()
+                batch = engine._decode_latents(z, cfg)
+                singles = torch.cat([engine._decode_latents(x, cfg) for x in z.split(1)])
+                self.assertEqual(batch.shape, (2, 3, 64, 528))
+                self.assertLess((batch - singles).abs().float().mean().item(), 0.01)
+
     def test_close_releases_compiled_scaled_blocks(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

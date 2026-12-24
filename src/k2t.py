@@ -11,6 +11,7 @@ from torch.nn.utils import parametrize
 from config import CompileMode, ModelType, PipelineConfig
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline
+from utils import vae_batch_size_for_budget
 
 if TYPE_CHECKING:
     from diffusers.pipelines.krea2.pipeline_krea2 import Krea2Pipeline
@@ -29,6 +30,9 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         # 不能丢弃 mask，或用只按有效长度截取前缀的 Flash 实现。
         pipe.transformer.set_attention_backend("native")
         pipe.vae.disable_slicing()
+        # 与 ZIT 同为 512 像素、25% 重叠。分片开关仍由每次运行决定。
+        pipe.vae.tile_sample_min_height = pipe.vae.tile_sample_min_width = 512
+        pipe.vae.tile_sample_stride_height = pipe.vae.tile_sample_stride_width = 384
         return pipe
 
     def _release_pipeline(self, pipe: Krea2Pipeline) -> None:
@@ -82,24 +86,41 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             return cast(torch.Tensor, output.images)
         return cast("Image.Image", output.images[0])
 
+    def _decode_size(self, cfg: PipelineConfig) -> tuple[int, int]:
+        # 打包后的潜变量只有 token 和通道两个非批量维度。
+        # __call__ 向上对齐像素尺寸，_unpack_latents 本身却会向下取整。
+        multiple = self.pipe.vae_scale_factor * self.pipe.patch_size
+        height = math.ceil(cfg.height / multiple) * multiple
+        width = math.ceil(cfg.width / multiple) * multiple
+        return height, width
+
     def _vae_batch_size(
         self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
     ) -> int:
-        # Qwen Image VAE 的激活和分片布局不同，不能套用 ZIT 的显存预算。
-        return 1
+        vae = self.pipe.vae
+        height, width = self._decode_size(cfg)
+        tile_h = min(height, vae.tile_sample_min_height) if tiling else height
+        tile_w = min(width, vae.tile_sample_min_width) if tiling else width
+        # 参考 ComfyUI 的 Wan 2.1 短序列解码系数。K2T 为单帧，1024² BF16
+        # 估算 4400 MiB，gfx1201 / ROCm 10.2 实测扣除 VAE 基线后为 4232 MiB。
+        elements = 2200 * tile_h * tile_w
+        if (tile_h, tile_w) != (height, width):
+            # Qwen 保留重叠分片（面积约为全图的 16/9）、拼好的行和最终 RGB 图。
+            elements += 4 * 3 * height * width
+        return vae_batch_size_for_budget(count, elements * vae.dtype.itemsize)
 
     def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
-        pipe = self.pipe
-        # __call__ 向上对齐像素尺寸，_unpack_latents 本身却会向下取整。
-        multiple = pipe.vae_scale_factor * pipe.patch_size
-        height = math.ceil(cfg.height / multiple) * multiple
-        width = math.ceil(cfg.width / multiple) * multiple
-        z = pipe._unpack_latents(latents, height, width)
+        z = self.pipe._unpack_latents(latents, *self._decode_size(cfg))
 
-        vae = pipe.vae
+        vae = self.pipe.vae
         shape = (1, vae.config.z_dim, 1, 1, 1)
         mean = torch.tensor(vae.config.latents_mean).view(shape).to(z)
         # 与 Diffusers 保持相同的 BF16 舍入顺序。
         inv_std = 1.0 / torch.tensor(vae.config.latents_std).view(shape).to(z)
-        pixels = vae.decode(z / inv_std + mean, return_dict=False)[0]
+        try:
+            pixels = vae.decode(z / inv_std + mean, return_dict=False)[0]
+        except BaseException:
+            # Qwen 的帧缓存可能在异常退出后继续持有 GPU 张量。
+            vae.clear_cache()
+            raise
         return cast(torch.Tensor, pixels[:, :, 0])

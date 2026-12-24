@@ -29,7 +29,7 @@ finally:
     sys.path.pop(0)
 
 
-def _on_cpu(tensor: torch.Tensor, **kwargs: object) -> torch.Tensor:
+def _on_cpu(tensor: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
     """测试期间仅模拟设备拷贝，使用真实的张量拼接、反归一化和 PNG 保存。"""
     return tensor.clone()
 
@@ -124,6 +124,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_k2t_sampling(self) -> None:
         self.cfg.model_type = ModelType.K2T
+        self.cfg.width, self.cfg.height = 95, 63
         self.cfg.steps = 6
         self.cfg.prompts = {"a": "one"}
         mask = torch.tensor([[True, False, False, True]])
@@ -135,6 +136,7 @@ class PipelineTests(unittest.TestCase):
                 pipe = MagicMock()
                 pipe._execution_device = torch.device("cpu")
                 pipe.encode_prompt.return_value = embeds, mask
+                pipe.vae_scale_factor, pipe.patch_size = 8, 2
                 pipe.vae.dtype = torch.bfloat16
                 z = torch.ones(1, 24, 64)
                 image = Image.new("RGB", (96, 64))
@@ -144,10 +146,13 @@ class PipelineTests(unittest.TestCase):
                     SimpleNamespace(images=z if asym else [image]),
                     SimpleNamespace(images=z if asym else [image]),
                 ]
-                pipe.image_processor.postprocess.return_value = [image]
+                pipe.image_processor.postprocess.return_value = [image, image.copy()]
                 with (
                     patch("k2t.load_k2t_pipeline", return_value=pipe),
-                    patch.object(engine, "_decode_latents", return_value=z) as decode,
+                    patch.object(
+                        torch.cuda, "mem_get_info", return_value=(15 << 30, 16 << 30)
+                    ) as mem,
+                    patch.object(engine, "_decode_latents", side_effect=lambda x, cfg: x) as decode,
                 ):
                     engine.init_pipeline("local", strategy, CompileMode.NONE)
                     engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(tiling=True))
@@ -167,7 +172,80 @@ class PipelineTests(unittest.TestCase):
                     self.assertTrue(torch.equal(params["prompt_embeds_mask"], mask))
                     self.assertTrue(torch.equal(params["prompt_embeds"], embeds))
                 sizes = [c.args[0].shape[0] for c in decode.call_args_list]
-                self.assertEqual(sizes, [1, 1] if asym else [])
+                self.assertEqual(sizes, [2] if asym else [])
+                self.assertEqual(mem.call_count, int(asym))
+
+    def k2t_model(self) -> tuple[K2TPipeline, MagicMock]:
+        self.cfg.model_type, self.cfg.prefix = ModelType.K2T, "k2t"
+        engine, pipe = K2TPipeline(), MagicMock()
+        pipe.vae_scale_factor, pipe.patch_size = 8, 2
+        pipe.vae.dtype = torch.bfloat16
+        with patch("k2t.load_k2t_pipeline", return_value=pipe):
+            engine.init_pipeline("local", OffloadStrategy.ASYM, CompileMode.NONE)
+        self.addCleanup(engine.close)
+        return engine, pipe
+
+    def test_k2t_batch_budget(self) -> None:
+        engine, _ = self.k2t_model()
+        self.enterContext(patch("utils.vram_reserve_bytes", return_value=1 << 30))
+        mem = self.enterContext(patch.object(torch.cuda, "mem_get_info"))
+        # 可用量已扣除余量。1023² 对齐至 1024²，分片时另计全图拼接。
+        for h, w, tiled, usable_mib, expected in (
+            (1023, 1023, False, 13200, 3),
+            (1023, 1023, False, 13199, 2),
+            (768, 1024, False, 13200, 4),
+            (1024, 1024, False, -1, 1),
+            (512, 512, True, 2200, 2),
+            (256, 1024, True, 1112, 2),
+            (1024, 1024, True, 2247, 1),
+            (1024, 1024, True, 13200, 8),
+        ):
+            with self.subTest(h=h, w=w, tiled=tiled, usable_mib=usable_mib):
+                self.cfg.height, self.cfg.width = h, w
+                mem.return_value = ((1024 + usable_mib) << 20, 16 << 30)
+                sample = torch.empty(1, ((h + 15) // 16) * ((w + 15) // 16), 64)
+                self.assertEqual(engine._vae_batch_size(10, sample, self.cfg, tiled), expected)
+
+    def test_k2t_decode_oom(self) -> None:
+        engine, pipe = self.k2t_model()
+        pipe.vae.config.z_dim = 1
+        pipe.vae.config.latents_mean, pipe.vae.config.latents_std = [0.0], [1.0]
+        pipe._unpack_latents.side_effect = lambda z, h, w: z.view(-1, 1, 1, 1, 1)
+        pipe.image_processor.postprocess.side_effect = lambda z, **kw: [
+            Image.new("L", (1, 1), int(v.item())) for v in z
+        ]
+        seeds = [9, 8, 7, 6, 5, 4, 3]
+        items = [(seed, "a", torch.tensor([float(seed)])) for seed in seeds]
+
+        # 首批成功，尾批 3 张失败，只从第 5 张开始按单张重试。
+        def decode(z: torch.Tensor, **kwargs: object) -> tuple[torch.Tensor]:
+            if len(z) == 3:
+                raise torch.cuda.OutOfMemoryError
+            return (z,)
+
+        pipe.vae.decode.side_effect = decode
+        with (
+            patch.object(engine, "_vae_batch_size", return_value=4) as budget,
+            patch.object(pipeline, "save_image_task", wraps=pipeline.save_image_task) as save,
+            self.assertLogs("pipeline", "WARNING"),
+        ):
+            engine._decode_and_save(self.cfg, VaeDecodeOptions(), items)
+        budget.assert_called_once()
+        self.assertEqual([len(c.args[0]) for c in pipe.vae.decode.call_args_list], [4, 3, 1, 1, 1])
+        self.assertEqual(save.call_count, len(seeds))
+        self.assertEqual(self.cfg._executed_seeds, seeds)
+        for seed in seeds:
+            with Image.open(self.cfg.outdir / f"k2t-{seed}-a.png") as image:
+                self.assertEqual(image.getpixel((0, 0)), seed)
+        pipe.vae.clear_cache.assert_called_once()
+        pipe.vae.decode.side_effect = torch.cuda.OutOfMemoryError("single")
+        with (
+            patch.object(torch.cuda, "mem_get_info") as mem,
+            self.assertRaisesRegex(torch.cuda.OutOfMemoryError, "single"),
+        ):
+            engine._decode_and_save(self.cfg, VaeDecodeOptions(parallel=False), items)
+        mem.assert_not_called()
+        self.assertEqual(pipe.vae.clear_cache.call_count, 2)
 
     def test_interrupt_during_manual_offload(self) -> None:
         for strategy in (OffloadStrategy.TEXT, OffloadStrategy.ASYM):

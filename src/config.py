@@ -398,7 +398,7 @@ def prompt_runtime_env(
             )
 
     vae_options = VaeDecodeOptions(
-        parallel=_prompt_bool("VAE 自动批量解码 (ZIT ASYM)", vae_options.parallel),
+        parallel=_prompt_bool("VAE 自动批量解码 (ASYM)", vae_options.parallel),
         tiling=_prompt_bool("VAE 分片解码", vae_options.tiling),
     )
     return strategy, compile_mode, vae_options
@@ -457,13 +457,13 @@ def init_config() -> (
         "--vae-parallel",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_VAE_OPTIONS.parallel,
-        help="ZIT ASYM 自动按显存选择 VAE 解码批量（1–8 张，默认开启），K2T 逐张解码",
+        help="ASYM 自动按显存选择 VAE 解码批量（1–8 张，默认开启）",
     )
     parser.add_argument(
         "--vae-tiling",
         action=argparse.BooleanOptionalAction,
         default=DEFAULT_VAE_OPTIONS.tiling,
-        help="开启 VAE 分片解码（ZIT 使用 512 像素，K2T 使用 Qwen VAE 默认值）",
+        help="开启 VAE 分片解码（512 像素，重叠 25%%，默认关闭）",
     )
     args: argparse.Namespace = parser.parse_args()
     vae_options = VaeDecodeOptions(parallel=args.vae_parallel, tiling=args.vae_tiling)

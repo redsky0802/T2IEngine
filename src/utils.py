@@ -108,7 +108,11 @@ def calculate_vae_batch_size(
     # 在 Gentoo（gfx1201，ROCm 10.2，FAST）上实测 ZIT 单张 1024×1024 BF16 整图解码，
     # 设置 MIOPEN_DEBUG_DISABLE_FIND_DB=1 后，扣除基线的显存峰值从 6016 降至 2434 MiB。
     sample_bytes = 2178 * latent_height * latent_width * 8 * 8 * dtype.itemsize
+    return vae_batch_size_for_budget(num_samples, sample_bytes)
 
+
+def vae_batch_size_for_budget(num_samples: int, sample_bytes: int) -> int:
+    """VAE 就位后按驱动空闲量扣除安全余量，至少尝试一张。"""
     gib = 1024**3
     free_bytes, total_bytes = torch.cuda.mem_get_info()
     reserve_bytes = vram_reserve_bytes()
