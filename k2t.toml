@@ -5,6 +5,7 @@ model_id = "~/ai/k2t-scaled"
 # model_id = "~/ai/k2t-model"
 
 # 仅支持本地 DiT LoRA（含 TextFusion），按配置顺序叠加，不合并到 FP8 权重。
+# 同一语法也适用于 diffusion_model.txtfusion.projector.diff（[1, 12] 直接增量）。
 # [[loras]]
 # path = "~/ai/k2t-lora/style.safetensors"
 # weight = 0.8

@@ -20,7 +20,13 @@ from tests.test_models import tiny_k2t
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 try:
-    from lora import CompiledLoraScales, LoraSpec, load_loras, set_lora_weights
+    from lora import (
+        CompiledLoraScales,
+        LoraError,
+        LoraSpec,
+        load_loras,
+        set_lora_weights,
+    )
 finally:
     sys.path.pop(0)
 
@@ -111,6 +117,11 @@ class LoraModelTests(unittest.TestCase):
         dit.bfloat16().eval()
         make_pipe: Callable[..., ZImagePipeline] = ZImagePipeline
         pipe = make_pipe(None, None, None, None, transformer=dit)
+        diff = self.adapter(
+            "k2t", {"diffusion_model.txtfusion.projector.diff": torch.ones(1, 12)}, 1.0
+        )
+        with self.assertRaisesRegex(LoraError, "仅 K2T"):
+            load_loras(pipe, (diff,))
         layer = "layers.0.attention.to_q"
         a, b = (_pair("transformer." + layer, rank=r) for r in (2, 4))
         # 第二支交给 ZImage 的内置转换器处理 alpha/rank，强度只应用一次。
@@ -137,6 +148,59 @@ class LoraModelTests(unittest.TestCase):
         set_lora_weights(pipe, tuple(replace(s, weight=0.0) for s in specs))
         self.assertTrue(torch.equal(dit.get_submodule(layer)(x), base))
         self.check_compiled_weights(pipe, dit.get_submodule(layer), x, *specs)
+
+    @torch.no_grad()
+    def test_k2t_projector_diff(self) -> None:
+        root, out = self.root / "base", self.root / "scaled"
+        tiny_k2t(root)
+        pack_k2t.pack(root, out, None, write=True, stats=False)
+        target = "diffusion_model.txtfusion.projector"
+        delta = torch.arange(-6, 6, dtype=torch.float32).reshape(1, 12) / 8
+        a = self.adapter("a", _pair(target, 12, 1, rank=64), 0.0)
+        b = self.adapter("b", {f"{target}.diff": delta}, -0.5)
+        # 用单位阵逐项检查 12 个系数。普通 LoRA 和直接增量可在不同文件中命中同一层。
+        x = torch.eye(12, dtype=BF16)
+        for folder in (root, out):
+            with self.subTest(folder=folder):
+                pipe = load_k2t_pipeline(folder)
+                dit = pipe.transformer
+                base = dit.text_fusion.projector
+                original = base.weight.clone()
+                expected = (base(x) + b.weight * delta.T).to(BF16)
+                load_loras(pipe, (a, b))
+                layer = dit.text_fusion.projector
+                self.assertTrue(torch.equal(layer(x), expected))
+                self.check_compiled_weights(pipe, layer, x, a, b)
+                self.assertTrue(torch.equal(base.weight, original))
+
+    def test_k2t_projector_validation(self) -> None:
+        root = self.root / "base"
+        tiny_k2t(root)
+        pipe = load_k2t_pipeline(root)
+        target = "diffusion_model.txtfusion.projector"
+        key = f"{target}.diff"
+        delta = torch.ones(1, 12)
+        cases = (
+            ({key: delta.T}, None),
+            ({key: delta.long()}, None),
+            ({key: delta * float("nan")}, None),
+            ({key: delta, "diffusion_model.txtmlp.1.diff": delta.clone()}, None),
+            ({key: delta, **_pair(target, 12, 1)}, None),
+            ({key: delta, **_pair("transformer.text_fusion.projector", 12, 1)}, None),
+            ({key: delta}, {"lora_adapter_metadata": '{"transformer.lora_alpha": 8}'}),
+        )
+        path = self.root / "invalid.safetensors"
+        for i, (tensors, metadata) in enumerate(cases):
+            save_file(tensors, path, metadata=metadata)
+            with self.subTest(i=i), self.assertRaises(LoraError):
+                load_loras(pipe, (LoraSpec(str(path)),))
+        self.assertFalse(hasattr(pipe.transformer, "peft_config"))
+        # 同一文件中其他层的普通 LoRA 仍按 Diffusers 的键名和 rank 规则加载。
+        spec = self.adapter("mixed", {key: delta, **_pair("diffusion_model.txtmlp.1")}, 0.25)
+        load_loras(pipe, (spec,))
+        dit = pipe.transformer
+        self.assertEqual(dit.text_fusion.projector.scaling["lora_0"], 0.25)
+        self.assertEqual(dit.txt_in.linear_1.scaling["lora_0"], 0.25)
 
     @torch.no_grad()
     def test_k2t_native_and_scaled(self) -> None:

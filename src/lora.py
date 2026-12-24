@@ -14,8 +14,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import torch
+    from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
+_K2T_PROJECTOR_DIFF = "diffusion_model.txtfusion.projector.diff"
 
 
 class LoraError(ValueError):
@@ -137,27 +139,71 @@ def _prepare_targets(dit: Any, state: dict[str, torch.Tensor]) -> set[str]:
     return targets
 
 
-def _load_one(pipe: Any, spec: LoraSpec, name: str) -> None:
+def _k2t_projector_lora(dit: Any, file: safe_open) -> dict[str, torch.Tensor]:
+    import torch
+    from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
+
+    if not isinstance(dit, Krea2Transformer2DModel):
+        raise LoraError(f"仅 K2T 支持 {_K2T_PROJECTOR_DIFF}")
+    # 将其余张量交给 Diffusers 时使用内存字典，不能静默丢弃文件中的 PEFT 配置。
+    if (file.metadata() or {}).get("lora_adapter_metadata"):
+        raise LoraError("K2T Projector 增量不能与 PEFT 配置混用")
+    delta = file.get_tensor(_K2T_PROJECTOR_DIFF)
+    if delta.shape != (1, 12) or not delta.is_floating_point():
+        raise LoraError(f"{_K2T_PROJECTOR_DIFF} 应为 [1, 12] 浮点张量")
+    delta = delta.to(dit.text_fusion.projector.weight.dtype)
+    if not torch.isfinite(delta).all():
+        raise LoraError(f"{_K2T_PROJECTOR_DIFF} 含非有限值")
+
+    # 单输出投影的 ΔW 可直接写成 B @ A = [1] @ ΔW。强度仍由 PEFT 分支应用。
+    return {
+        "transformer.text_fusion.projector.lora_A.weight": delta,
+        "transformer.text_fusion.projector.lora_B.weight": delta.new_ones((1, 1)),
+    }
+
+
+def _read_lora_state(
+    pipe: Any, path: Path
+) -> tuple[dict[str, torch.Tensor], dict[str, Any] | None]:
     from safetensors import safe_open
 
-    path = Path(spec.path).expanduser().resolve(strict=True)
-    stamp = _stamp(path)
-    if not spec.path.endswith(".safetensors") or _sha256(path, stamp) != spec.sha256:
-        raise LoraError("文件格式或校验值不符")
+    source: str | dict[str, torch.Tensor] = str(path)
+    projector: dict[str, torch.Tensor] = {}
     # Diffusers 会过滤部分 DoRA 键。必须先检查原件，避免只加载其中的普通 LoRA。
     with safe_open(path, framework="pt", device="cpu") as file:
-        for key in file.keys():  # noqa: SIM118 - safe_open 不支持直接迭代
+        keys = file.keys()
+        for key in keys:
             if "dora_scale" in key or "lora_magnitude_vector" in key or ".lokr_" in key:
                 raise LoraError(f"不支持 DoRA 或 LoKr 权重 {key}")
+            if key.endswith(".diff") and key != _K2T_PROJECTOR_DIFF:
+                raise LoraError(f"不支持直接增量 {key}")
             if key.endswith(".alpha"):
                 alpha = file.get_tensor(key).item()
                 if not math.isfinite(alpha) or alpha <= 0:
                     raise LoraError(f"无效的 LoRA alpha {key}")
+        if _K2T_PROJECTOR_DIFF in keys:
+            projector = _k2t_projector_lora(pipe.transformer, file)
+            if len(keys) == 1:
+                return projector, None
+            source = {k: file.get_tensor(k) for k in keys if k != _K2T_PROJECTOR_DIFF}
 
-    # 由各模型自己的 Diffusers loader 转换键名、处理 alpha 并保留 PEFT 元数据。
+    # 先统一普通 LoRA 的键名，以便识别同一文件内重复定义的 Projector。
     state, metadata = pipe.lora_state_dict(
-        str(path), local_files_only=True, use_safetensors=True, return_lora_metadata=True
+        source, local_files_only=True, use_safetensors=True, return_lora_metadata=True
     )
+    if projector:
+        if state.keys() & projector.keys():
+            raise LoraError("同一文件不能同时包含 Projector 的直接增量和 LoRA 权重")
+        state.update(projector)
+    return state, metadata
+
+
+def _load_one(pipe: Any, spec: LoraSpec, name: str) -> None:
+    path = Path(spec.path).expanduser().resolve(strict=True)
+    stamp = _stamp(path)
+    if not spec.path.endswith(".safetensors") or _sha256(path, stamp) != spec.sha256:
+        raise LoraError("文件格式或校验值不符")
+    state, metadata = _read_lora_state(pipe, path)
     if not state:
         raise LoraError("缺少 DiT LoRA 权重")
     if metadata and (
