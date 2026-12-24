@@ -5,6 +5,11 @@ model_type = "zit"
 # model_id = "Tongyi-MAI/Z-Image-Turbo"
 model_id = "/home/redsky/ai/zit-bf16"
 
+# 可重复添加 [[loras]]，按顺序叠加。相对路径以此配置文件所在目录为准。
+# [[loras]]
+# path = "~/ai/zit-lora/style.safetensors"
+# weight = 0.8  # 默认 1.0，可为零或负值。归档自动写入 sha256，重放时校验。
+
 [generation]
 # 官方推荐原生输出分辨率 (1024x1024)
 width = 1024

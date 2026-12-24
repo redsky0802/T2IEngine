@@ -3,11 +3,14 @@ import itertools
 import logging
 import re
 import tomllib
-import tomli_w
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+import tomli_w
+
+from lora import LoraSpec, parse_loras
 
 # 获得当前模块独立的 Logger 实例 (依赖标准库层级冒泡)
 logger: logging.Logger = logging.getLogger(__name__)
@@ -139,6 +142,7 @@ class PipelineConfig:
     prompts: dict[str, str] = field(
         default_factory=lambda: {"base": "The quick brown fox jumps over the lazy dog."}
     )
+    loras: tuple[LoraSpec, ...] = ()
     # 内部运行态记录：通过命名回调收集实际执行的随机种子
     _executed_seeds: list[int] = field(default_factory=list, init=False, repr=False)
 
@@ -147,7 +151,7 @@ class PipelineConfig:
         return cls()
 
     def to_toml_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "model": {
                 "model_type": str(self.model_type),
                 "model_id": self.model_id,
@@ -163,9 +167,12 @@ class PipelineConfig:
             },
             "prompts": self.prompts,
         }
+        if self.loras:
+            data["loras"] = [spec.to_dict() for spec in self.loras]
+        return data
 
     @classmethod
-    def from_toml_dict(cls, data: dict[str, Any]) -> "PipelineConfig":
+    def from_toml_dict(cls, data: dict[str, Any], directory: Path = Path(".")) -> "PipelineConfig":
         default_inst: PipelineConfig = cls.default()
         gen_data: dict[str, Any] = data.get("generation") or {}
         model_data: dict[str, Any] = data.get("model") or {}
@@ -214,6 +221,7 @@ class PipelineConfig:
             outdir=outdir_path,
             prefix=str(gen_data.get("prefix") or model_type.value),
             prompts=_expand_prompts(clean_prompts),
+            loras=parse_loras(data.get("loras", []), directory),
         )
 
     def format_filename(self, seed: int, key: str) -> str:
@@ -402,6 +410,7 @@ def load_config(toml_path: str = default_cfg_file) -> tuple[PipelineConfig, bool
     try:
         with open(toml_path, "rb") as f:
             data: dict[str, Any] = tomllib.load(f)
+        cfg = PipelineConfig.from_toml_dict(data, Path(toml_path).parent)
     except FileNotFoundError:
         toml_string: str = tomli_w.dumps(default_config.to_toml_dict())
         logger.warning(
@@ -412,7 +421,6 @@ def load_config(toml_path: str = default_cfg_file) -> tuple[PipelineConfig, bool
         logger.error(f"配置文件解析失败: {e}")
         return default_config, False
 
-    cfg: PipelineConfig = PipelineConfig.from_toml_dict(data)
     return cfg, True
 
 

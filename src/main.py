@@ -20,6 +20,7 @@ from config import (
     prompt_runtime_env,
 )
 from logger import setup_pipeline_logger
+from lora import LoraError, lora_key, verify_loras
 from utils import lock_glibc_allocator
 
 # 获得当前模块独立的 Logger 实例
@@ -61,6 +62,7 @@ class PipelineKey:
     model_id: str
     strategy: OffloadStrategy
     compile_mode: CompileMode
+    loras: tuple[tuple[str, str | None], ...]
 
 
 class PipelineSession:
@@ -83,20 +85,26 @@ class PipelineSession:
         compile_mode: CompileMode,
         vae_options: VaeDecodeOptions,
     ) -> None:
-        key = PipelineKey(cfg.model_type, cfg.model_id, strategy, compile_mode)
+        # 先验证归档校验值。强度可单独切换，文件、内容或顺序变化才重建管线。
+        loras = verify_loras(cfg.loras)
+        key = PipelineKey(cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras))
         if self._pipe is None or self._key != key:
             # 在新实例的显存预检前释放旧权重。加载失败时不能命中旧缓存。
             self.close()
             self._pipe = BasePipeline.create(cfg.model_type)
             try:
-                self._pipe.init_pipeline(cfg.model_id, strategy, compile_mode)
+                self._pipe.init_pipeline(cfg.model_id, strategy, compile_mode, loras)
             except BaseException:
                 self.close()
                 raise
             self._key = key
         else:
             logger.info("管线配置未变更，直接复用当前管线实例")
-        self._pipe.dispatch_pipeline(cfg, vae_options)
+        try:
+            self._pipe.dispatch_pipeline(cfg, vae_options)
+        except LoraError:
+            self.close()
+            raise
 
 
 def main() -> None:
@@ -163,6 +171,9 @@ def main() -> None:
                 print()
                 logger.info("收到 EOF 信号，系统安全退出")
                 return
+            except LoraError as exc:
+                logger.error("%s", exc)
+                continue
             except KeyboardInterrupt:
                 print()
                 logger.warning("捕捉到中断信号，当前任务已终止")
@@ -170,7 +181,7 @@ def main() -> None:
                 continue
             # 退出 except 后，中断回溯不再持有模型及生成中的张量。
             session.close()
-    except MemoryError as exc:
+    except (MemoryError, LoraError) as exc:
         logger.error("%s", exc)
         sys.exit(1)
     finally:

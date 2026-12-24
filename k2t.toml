@@ -4,6 +4,16 @@ model_type = "k2t"
 model_id = "~/ai/k2t-scaled"
 # model_id = "~/ai/k2t-model"
 
+# 仅支持本地 DiT LoRA（含 TextFusion），按配置顺序叠加，不合并到 FP8 权重。
+# [[loras]]
+# path = "~/ai/k2t-lora/style.safetensors"
+# weight = 0.8
+#
+# [[loras]]
+# path = "~/ai/k2t-lora/detail.safetensors"
+# weight = 0.5
+# 归档自动写入各文件完整的 sha256，重放时校验。
+
 [generation]
 width = 1024
 height = 1024

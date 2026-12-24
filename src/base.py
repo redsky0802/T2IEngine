@@ -11,6 +11,7 @@ from config import (
     PipelineConfig,
     VaeDecodeOptions,
 )
+from lora import LoraSpec
 
 
 class BasePipeline(ABC):
@@ -44,6 +45,7 @@ class BasePipeline(ABC):
         model_id: str,
         strategy: OffloadStrategy,
         compile_mode: CompileMode,
+        loras: tuple[LoraSpec, ...] = (),
     ) -> None:
         """根据卸载策略加载模型权重并初始化内部管线实例"""
         raise NotImplementedError

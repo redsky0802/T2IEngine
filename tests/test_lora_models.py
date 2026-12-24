@@ -1,0 +1,142 @@
+"""在 CPU 上使用真实的 Diffusers 和 PEFT 验证独立 LoRA 分支。"""
+
+import sys
+import unittest
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import torch
+from diffusers.models.transformers.transformer_z_image import ZImageTransformer2DModel
+from diffusers.pipelines.z_image.pipeline_z_image import ZImagePipeline
+from safetensors.torch import save_file
+
+from models import pack_k2t
+from models.k2t_local import load_k2t_pipeline
+from models.k2t_scaled import BF16, FP8, ScaledLinear
+from tests.test_models import tiny_k2t
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+try:
+    from lora import LoraSpec, load_loras, set_lora_weights
+finally:
+    sys.path.pop(0)
+
+
+def _pair(
+    target: str, inputs: int = 16, outputs: int = 16, rank: int = 2
+) -> dict[str, torch.Tensor]:
+    return {
+        f"{target}.lora_A.weight": torch.randn(rank, inputs, dtype=BF16) * 0.25,
+        f"{target}.lora_B.weight": torch.randn(outputs, rank, dtype=BF16) * 0.25,
+    }
+
+
+class LoraModelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.default_generator.manual_seed(42)
+
+    def adapter(self, folder: str, tensors: dict[str, torch.Tensor], weight: float) -> LoraSpec:
+        path = self.root / folder / "adapter.safetensors"
+        path.parent.mkdir()
+        save_file(tensors, path)
+        return LoraSpec(path=str(path), weight=weight)
+
+    @torch.no_grad()
+    def test_zit_same_filename(self) -> None:
+        dit = ZImageTransformer2DModel(
+            dim=16,
+            n_layers=1,
+            n_refiner_layers=1,
+            n_heads=2,
+            n_kv_heads=2,
+            cap_feat_dim=16,
+            axes_dims=[2, 2, 4],
+        )
+        dit.bfloat16().eval()
+        make_pipe: Callable[..., ZImagePipeline] = ZImagePipeline
+        pipe = make_pipe(None, None, None, None, transformer=dit)
+        layer = "layers.0.attention.to_q"
+        a, b = (_pair("transformer." + layer, rank=r) for r in (2, 4))
+        # 第二支交给 ZImage 的内置转换器处理 alpha/rank，强度只应用一次。
+        down, up = b.values()
+        other = {
+            f"diffusion_model.{layer}.lora_down.weight": down,
+            f"diffusion_model.{layer}.lora_up.weight": up,
+            f"diffusion_model.{layer}.alpha": torch.tensor(2.0),
+        }
+        specs = self.adapter("a", a, 0.5), self.adapter("b", other, -0.25)
+        x = torch.randn(3, 16, dtype=BF16)
+        base = dit.get_submodule(layer)(x)
+        load_loras(pipe, specs)
+        expected = base
+        for spec, tensors, factor in zip(specs, (a, b), (1.0, 0.5), strict=True):
+            down, up = tensors.values()
+            expected = expected + (x @ down.T @ up.T) * (spec.weight * factor)
+        self.assertTrue(torch.equal(dit.get_submodule(layer)(x), expected))
+        # 模拟在相同 inode 上原地覆盖 LoRA 数据区，当前任务不应受到影响。
+        with Path(specs[0].path).open("r+b") as file:
+            file.seek(-sum(t.nbytes for t in a.values()), 2)
+            file.write(bytes(sum(t.nbytes for t in a.values())))
+        self.assertTrue(torch.equal(dit.get_submodule(layer)(x), expected))
+        set_lora_weights(pipe, tuple(replace(s, weight=0.0) for s in specs))
+        self.assertTrue(torch.equal(dit.get_submodule(layer)(x), base))
+
+    @torch.no_grad()
+    def test_k2t_native_and_scaled(self) -> None:
+        root, out = self.root / "base", self.root / "scaled"
+        tiny_k2t(root)
+        pack_k2t.pack(root, out, None, write=True, stats=False)
+        target = "diffusion_model.blocks.0.attn.wq"
+        a = self.adapter("a", _pair(target), 0.75)
+        b = self.adapter(
+            "b",
+            {
+                **_pair(target, rank=4),
+                **_pair("diffusion_model.txtfusion.layerwise_blocks.0.attn.wq"),
+                **_pair("diffusion_model.txtfusion.refiner_blocks.0.mlp.up", outputs=32),
+                **_pair("diffusion_model.txtfusion.projector", 12, 1, rank=64),
+                **_pair("diffusion_model.txtmlp.1"),
+                **_pair("diffusion_model.txtmlp.3"),
+            },
+            0.5,
+        )
+        args = (
+            torch.randn(1, 4, 64, dtype=BF16),
+            torch.randn(1, 6, 12, 16, dtype=BF16),
+            torch.tensor([0.5]),
+            torch.zeros(10, 3),
+        )
+        for folder in (root, out):
+            with self.subTest(folder=folder):
+                pipe = load_k2t_pipeline(folder)
+                dit = pipe.transformer
+                dit.set_attention_backend("native")
+                base = dit(*args, return_dict=False)[0]
+                q = dit.transformer_blocks[0].attn.to_q
+                original = q.weight.view(torch.uint8).clone()
+                scale = q.weight_scale.clone() if isinstance(q, ScaledLinear) else None
+                load_loras(pipe, (a, b))
+                branch = {k: p.dtype for k, p in dit.named_parameters() if ".lora_" in k}
+                self.assertEqual(len(branch), 14)
+                for key, dtype in branch.items():
+                    fp32 = folder == out and key.startswith("text_fusion.projector.")
+                    self.assertEqual(dtype, torch.float32 if fp32 else BF16, key)
+                both = dit(*args, return_dict=False)[0]
+                self.assertTrue(torch.isfinite(both).all())
+                set_lora_weights(pipe, (a, replace(b, weight=0.0)))
+                first = dit(*args, return_dict=False)[0]
+                self.assertFalse(torch.equal(first, both))
+                self.assertFalse(torch.equal(first, base))
+                set_lora_weights(pipe, (replace(a, weight=0.0), replace(b, weight=0.0)))
+                self.assertTrue(torch.equal(dit(*args, return_dict=False)[0], base))
+                self.assertTrue(torch.equal(q.weight.view(torch.uint8), original))
+                if folder == out:
+                    assert isinstance(q, ScaledLinear) and scale is not None
+                    self.assertEqual(q.weight.dtype, FP8)
+                    self.assertTrue(torch.equal(q.weight_scale, scale))

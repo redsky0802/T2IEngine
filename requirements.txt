@@ -1,6 +1,8 @@
 diffusers
 transformers
 accelerate
+peft>=0.22.0
+safetensors
 # flash_attn
 psutil
 tomli_w

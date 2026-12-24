@@ -12,6 +12,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
 import torch
@@ -23,6 +24,14 @@ from config import (
     OffloadStrategy,
     PipelineConfig,
     VaeDecodeOptions,
+)
+from lora import (
+    LoraError,
+    LoraSpec,
+    load_loras,
+    lora_key,
+    set_lora_weights,
+    verify_loras,
 )
 from utils import save_image_task, vacuum_memory
 from vram import check_vram
@@ -69,6 +78,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def __init__(self) -> None:
         super().__init__()
         self._pipe: PipeT | None = None
+        self._loras: tuple[LoraSpec, ...] = ()
 
     @property
     def pipe(self) -> PipeT:
@@ -111,7 +121,11 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         raise NotImplementedError
 
     def init_pipeline(
-        self, model_id: str, strategy: OffloadStrategy, compile_mode: CompileMode
+        self,
+        model_id: str,
+        strategy: OffloadStrategy,
+        compile_mode: CompileMode,
+        loras: tuple[LoraSpec, ...] = (),
     ) -> None:
         self.close()
         self.strategy = strategy
@@ -127,6 +141,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         self._pipe = self._load_pipeline(model_id)
         logger.debug("权重加载与模型配置完成 | 耗时 %.2fs", time.time() - start)
         try:
+            # 在 CPU 上完成注入，让预检、Accelerate 和编译器都能看到完整的 DiT。
+            self._loras = load_loras(self.pipe, loras)
             self._configure_pipeline()
         except BaseException:
             self.close()
@@ -168,6 +184,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
 
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None
+        self._loras = ()
         if pipe is None:
             return
         try:
@@ -181,6 +198,16 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     ) -> None:
         if not isinstance(cfg.prompts, dict) or not cfg.prompts:
             raise ValueError("prompts 参数必须为非空字典")
+        if cfg.loras != self._loras:
+            checked = verify_loras(cfg.loras)
+            if lora_key(checked) != lora_key(self._loras):
+                raise LoraError("LoRA 文件已变化，请重新初始化管线")
+            if checked != self._loras:
+                set_lora_weights(self.pipe, checked)
+                self._loras = checked
+            # 归档用实际摘要，不把未指定摘要的输入配置锁定到这次加载的文件。
+            cfg = copy(cfg)
+            cfg.loras = checked
         if vae_options.tiling:
             self.pipe.vae.enable_tiling()
         else:
