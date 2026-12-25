@@ -5,7 +5,7 @@
 | 子命令 | 默认输入 `--model` | 默认输出 `--out` |
 | --- | --- | --- |
 | `zit` | `~/ai/zit-model` | `~/ai/zit-bf16` |
-| `k2t` | `~/ai/k2t-model` | `~/ai/k2t-scaled` |
+| `k2t` | `~/ai/k2t-model` | `~/ai/k2t-scaled-v2` |
 
 - `plan` 预览精度和预计大小，不写入成品。省略动作时默认执行它。
 - `build` 在目标目录的同级临时目录中制作，回读通过后再改名。目标已存在或位于原版内部时拒绝写入。
@@ -48,13 +48,14 @@ python -B -m models k2t build --mixed "$old" --out "$new"
 DIFFUSERS_DISABLE_REMOTE_CODE=1 python -B -m models k2t check --out "$new"
 ```
 
-也可去掉 `--mixed "$old"` 从原版重新量化。验证后将配置的 `model_id` 改为
-`"~/ai/k2t-scaled-v2"`。Projector 及其 LoRA 分支改为 BF16 后，同 seed 的图像可能改变。
+也可去掉 `--mixed "$old"` 从原版重新量化。仓库的 `k2t.toml` 和打包器均默认使用
+`~/ai/k2t-scaled-v2`。自定义配置请同步修改 `model_id`。
+Projector 及其 LoRA 分支改为 BF16 后，同 seed 的图像可能改变。
 复现旧版结果时请保留旧配置、代码和 v1 模型。
 
 ### 在 T2IEngine 中加载
 
-在仓库根目录运行 [k2t.toml](../k2t.toml) 示例。保持 `model_type = "k2t"`，只改 `model_id` 即可在 `~/ai/k2t-scaled` 和 `~/ai/k2t-model` 之间切换。引擎按本地索引和组件配置识别两种格式。
+在仓库根目录运行 [k2t.toml](../k2t.toml) 示例。保持 `model_type = "k2t"`，只改 `model_id` 即可在 `~/ai/k2t-scaled-v2` 和 `~/ai/k2t-model` 之间切换。引擎按本地索引和组件配置识别两种格式。
 
 ```bash
 python src/main.py -c k2t.toml --offload asym --compile none
@@ -90,7 +91,7 @@ ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批
 ```python
 from models.k2t_local import load_scaled_pipeline
 
-pipe = load_scaled_pipeline("~/ai/k2t-scaled")
+pipe = load_scaled_pipeline("~/ai/k2t-scaled-v2")
 ```
 
 本地入口从仓库导入 `K2TScaledTransformer`，检查配置、权重和缩放因子，直接把实例传给 `Krea2Pipeline.from_pretrained(..., transformer=dit)`。Diffusers 加载另外四个组件。整个过程不执行模型目录的 Python 文件，也不修改磁盘上的索引。
@@ -112,7 +113,7 @@ import torch
 from diffusers import DiffusionPipeline
 
 pipe = DiffusionPipeline.from_pretrained(
-    str(Path.home() / "ai/k2t-scaled"),
+    str(Path.home() / "ai/k2t-scaled-v2"),
     dtype=torch.bfloat16,
     use_safetensors=True,
     local_files_only=True,

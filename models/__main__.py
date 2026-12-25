@@ -12,7 +12,7 @@ def main() -> None:
     ai = Path.home() / "ai"
     for name, target, help_text in (
         ("zit", "zit-bf16", "Z-Image-Turbo / BF16"),
-        ("k2t", "k2t-scaled", "Krea-2-Turbo / Scaled FP8"),
+        ("k2t", "k2t-scaled-v2", "Krea-2-Turbo / Scaled FP8 v2"),
     ):
         cmd = commands.add_parser(name, help=help_text, description=help_text)
         cmd.add_argument(

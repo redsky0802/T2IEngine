@@ -150,6 +150,7 @@ def main() -> int:
     if len(set(args.cases)) != len(args.cases):
         p.error("用 --rounds 重复执行，--cases 不能重复")
     cfg = common.template(args.k2t, ModelType.K2T)
+    print(f"K2T 模型目录 {cfg.model_id}")
     for name in args.cases:
         case = CASES[name]
         print(

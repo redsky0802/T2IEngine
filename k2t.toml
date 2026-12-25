@@ -1,14 +1,14 @@
 [model]
 model_type = "k2t"
 # 原版和混合精度目录共用同一套配置，按 model_index.json 选择加载方式。
-model_id = "~/ai/k2t-scaled"
+model_id = "~/ai/k2t-scaled-v2"
 # model_id = "~/ai/k2t-model"
 
 # 每次运行按提示词预计算文本融合，预热和各个 seed 共用。MODULE / SEQ 仍逐步融合。
 # 省略此项时沿用逐步融合，便于复现实验。
 precompute_text = true
 
-# 仅限 k2t-scaled。开启后主干使用动态 E4M3 激活和原始 FP8 权重，
+# 仅限 K2T scaled v2。开启后主干使用动态 E4M3 激活和原始 FP8 权重，
 # 需要支持 F.scaled_mm 的 PyTorch 和设备。同 seed 的画面可能变化。
 fp8_gemm = false
 
