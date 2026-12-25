@@ -1,0 +1,231 @@
+"""用 CPU 小张量跑通长测入口。保留真实的会话切换、预算、尾批和归档。"""
+
+import io
+import json
+import sys
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import torch
+from PIL import Image
+
+from tests.engine import (
+    CompileMode,
+    K2TPipeline,
+    LatentItem,
+    ModelType,
+    OffloadStrategy,
+    PipelineConfig,
+    VaeDecodeOptions,
+    ZitPipeline,
+)
+from tests.longrun import common, switch, vae
+from tests.pipeline_case import PipelineCase
+
+
+class LongRunTests(PipelineCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = self.cfg.outdir
+        self.enterContext(patch.object(common, "ROOT", self.root))
+        for name, model in (("default", "zit"), ("k2t", "k2t")):
+            (self.root / f"{name}.toml").write_text(
+                f'[model]\nmodel_type = "{model}"\n', encoding="utf-8"
+            )
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(common, "start", return_value=self.root))
+        self.enterContext(patch.object(torch.version, "hip", "7.17"))
+        self.enterContext(patch.object(torch.cuda, "reset_peak_memory_stats"))
+        self.enterContext(patch.object(torch.cuda, "memory_allocated", return_value=0))
+        self.enterContext(patch.object(torch.cuda, "memory_reserved", return_value=0))
+        stats = {
+            "num_alloc_retries": 0,
+            "num_ooms": 0,
+            "allocated_bytes.all.peak": 0,
+            "reserved_bytes.all.peak": 0,
+        }
+        self.enterContext(patch.object(torch.cuda, "memory_stats", return_value=stats))
+        self.enterContext(
+            patch.object(torch.cuda, "mem_get_info", return_value=(16 << 30, 16 << 30))
+        )
+
+    def events(self, event: str) -> list[dict[str, Any]]:
+        path = self.root / "results.jsonl"
+        rows = (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
+        return [row for row in rows if row["event"] == event]
+
+    def test_template_and_output(self) -> None:
+        path = self.root / "custom.toml"
+        path.write_text(
+            """[model]
+model_type = "k2t"
+fp8_gemm = true
+[generation]
+seeds = [81]
+steps = 6
+prefix = "daily"
+[prompts]
+test = "a {red,blue} tram"
+""",
+            encoding="utf-8",
+        )
+        original = path.read_bytes()
+        with self.assertRaises(ValueError):
+            common.template(path, ModelType.ZIT)
+        source = common.template(path, ModelType.K2T)
+        cfg = common.job(source, self.root / "run", 2)
+        self.assertTrue(cfg.fp8_gemm)
+        self.assertEqual(
+            (cfg.prompts, cfg.steps, cfg.seeds), ({"sample": "a red tram"}, 6, [81, 82])
+        )
+        self.assertEqual(source.seeds, [81])
+        self.assertEqual(path.read_bytes(), original)
+        cfg.outdir.mkdir()
+        cfg.dump_toml()
+        with self.assertRaisesRegex(ValueError, "图片清单"):
+            common.verify(cfg)
+        for seed in cfg.seeds:
+            Image.new("RGB", (64, 64)).save(cfg.outdir / f"k2t-{seed}-sample.png")
+        with self.assertRaisesRegex(ValueError, "尺寸"):
+            common.verify(cfg)
+        cfg.width = cfg.height = 64
+        with self.assertRaisesRegex(ValueError, "generation"):
+            common.verify(cfg)
+
+    def vae_pipe(self) -> MagicMock:
+        pipe = MagicMock()
+        pipe.vae_scale_factor, pipe.patch_size = 8, 2
+        pipe.vae.dtype = torch.bfloat16
+        pipe.vae.use_slicing = False
+        pipe.vae.enable_tiling.side_effect = lambda: setattr(pipe.vae, "use_tiling", True)
+        pipe.vae.disable_tiling.side_effect = lambda: setattr(pipe.vae, "use_tiling", False)
+        pipe.encode_prompt.return_value = (torch.ones(1), torch.ones(1))
+        pipe._execution_device = "cpu"
+        pipe.return_value = SimpleNamespace(images=torch.zeros(1, 1))
+
+        def decode(z: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
+            pipe.image_processor.postprocess.return_value = [
+                Image.new("L", (cfg.width, cfg.height))
+            ] * len(z)
+            return z
+
+        self.enterContext(patch("k2t.load_k2t_pipeline", return_value=pipe))
+        self.enterContext(patch.object(K2TPipeline, "_decode_latents", side_effect=decode))
+        return pipe
+
+    def test_vae_matrix(self) -> None:
+        self.vae_pipe()
+        with patch.object(sys, "argv", ["vae", "--compile", "none"]):
+            self.assertEqual(vae.main(), 0)
+        self.assertEqual(
+            [r["batches"] for r in self.events("decode")],
+            [[3, 1], [3, 3], [2, 1], [2, 2], [8], [1, 1, 1]],
+        )
+
+    def test_interrupted_case(self) -> None:
+        pipe = self.vae_pipe()
+        # 首次预热后中断采样。再次运行必须重新加载，且保留第一次归档。
+        pipe.side_effect = [pipe.return_value, KeyboardInterrupt] + [pipe.return_value] * 5
+        args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(vae.main(), 0)
+        self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
+        self.assertEqual(self.events("interrupted")[0]["case"], "001-V1")
+        self.assertEqual(self.events("decode")[0]["case"], "001-V1-retry")
+        self.assertTrue((self.root / "001-V1" / "k2t.toml").exists())
+
+    def test_vae_recovery_is_reported(self) -> None:
+        self.vae_pipe()
+        # 对首个三张批次注入 MIOpen 异常。恢复成功也不能算正常批量通过。
+        original = K2TPipeline._decode_batch
+        attempts: list[int] = []
+
+        def decode(
+            engine: K2TPipeline, batch: list[LatentItem], cfg: PipelineConfig
+        ) -> list[Image.Image]:
+            attempts.append(len(batch))
+            if len(attempts) == 1:
+                raise RuntimeError("miopenStatusUnknownError")
+            return original(engine, batch, cfg)
+
+        with (
+            patch.object(K2TPipeline, "_decode_batch", new=decode),
+            patch.object(sys, "argv", ["vae", "--cases", "V1", "--compile", "none"]),
+            self.assertLogs("pipeline", "WARNING"),
+        ):
+            self.assertEqual(vae.main(), 1)
+        row = self.events("decode")[0]
+        self.assertEqual(row["attempts"], [3, 2, 2])
+        self.assertEqual(row["batches"], [2, 2])
+
+    def test_vae_limits_and_retries(self) -> None:
+        engine = vae.MeasuredK2T()
+        case = vae.CASES["V1"]
+        engine.retries = engine.ooms = 0
+        engine.batches = engine.attempts = [2, 2]
+        engine.usable = 12374 * common.MIB
+        self.assertEqual(engine.status(case), "LIMITED")
+        engine.usable += common.MIB
+        self.assertEqual(engine.status(case), "FAIL")
+        engine.attempts = [3, 2, 2]
+        self.assertEqual(engine.status(case), "FAIL")
+        engine.batches = engine.attempts = [3, 1]
+        engine.retries = 1
+        self.assertEqual(engine.status(case), "FAIL")
+
+    def test_switch(self) -> None:
+        # 不让 Mock 保存模型引用，验证真正的对象释放。
+        def init(engine: Any, *args: object, **kwargs: object) -> None:
+            engine._pipe = SimpleNamespace(transformer=torch.nn.Linear(2, 2))
+
+        def dispatch(engine: Any, cfg: PipelineConfig, options: object) -> None:
+            self.assertEqual(engine.model_type, cfg.model_type)
+            cfg.dump_toml()
+            name = cfg.format_filename(cfg.seeds[0], "sample")
+            Image.new("L", (cfg.width, cfg.height)).save(cfg.outdir / name)
+            cfg.dump_toml(is_final=True)
+
+        for cls in (ZitPipeline, K2TPipeline):
+            self.enterContext(patch.object(cls, "init_pipeline", new=init))
+            self.enterContext(patch.object(cls, "dispatch_pipeline", new=dispatch))
+        rss = [20, 30, 25, 35, 28, 41]
+        with (
+            patch("tests.longrun.switch.psutil.Process") as proc,
+            patch.object(
+                sys,
+                "argv",
+                ["switch", "--compile", "none", "--rounds", "3", "--max-rss-growth-mib", "5"],
+            ),
+        ):
+            proc.return_value.memory_info.side_effect = [
+                SimpleNamespace(rss=n * common.MIB) for n in rss
+            ]
+            self.assertEqual(switch.main(), 1)
+        rows = self.events("close")
+        self.assertEqual([r["model"] for r in rows], ["zit", "k2t"] * 3)
+        self.assertEqual([r["rss_growth_mib"] for r in rows], [None, None, 0, 0, 3, 6])
+        self.assertEqual([r["status"] for r in rows], ["PASS"] * 5 + ["FAIL"])
+        self.assertEqual(self.events("summary")[0]["closed"], 6)
+
+    def test_switch_detects_live_weights(self) -> None:
+        session = switch.SwitchSession(self.root, None)
+        weight = torch.nn.Linear(32, 32)
+        with (
+            patch.object(ZitPipeline, "_load_pipeline", return_value=MagicMock(transformer=weight)),
+            patch.object(ZitPipeline, "dispatch_pipeline"),
+        ):
+            session.run(self.cfg, OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions())
+            session.close()
+        self.assertEqual(session.failed, 1)
+        self.assertEqual(self.events("close")[0]["live_dit_bytes"], (32 * 32 + 32) * 4)
+
+    def test_switch_init_error(self) -> None:
+        with (
+            patch.object(ZitPipeline, "_load_pipeline", side_effect=ValueError("missing weights")),
+            self.assertRaisesRegex(ValueError, "missing weights"),
+            self.assertLogs(level="ERROR"),
+            patch.object(sys, "argv", ["switch"]),
+        ):
+            switch.main()

@@ -27,6 +27,8 @@ try:
         verify_loras,
     )
     from main import PipelineSession
+    from pipeline import LatentItem
+    from utils import lock_glibc_allocator, vram_reserve_bytes
     from zit import ZitPipeline
 finally:
     sys.path.pop(0)
@@ -37,6 +39,7 @@ __all__ = [
     "CompiledLoraScales",
     "FP8GemmError",
     "K2TPipeline",
+    "LatentItem",
     "LoraError",
     "LoraSpec",
     "ModelType",
@@ -47,8 +50,10 @@ __all__ = [
     "ZitPipeline",
     "load_config",
     "load_loras",
+    "lock_glibc_allocator",
     "pipeline",
     "set_lora_weights",
     "verify_loras",
     "vram",
+    "vram_reserve_bytes",
 ]

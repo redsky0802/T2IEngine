@@ -1,0 +1,199 @@
+"""W9 / V1～V6。实测 K2T ASYM 解码预算、尾批、重试和图片归档。"""
+
+import logging
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import torch
+from PIL import Image
+
+from tests.engine import (
+    CompileMode,
+    K2TPipeline,
+    LatentItem,
+    ModelType,
+    OffloadStrategy,
+    PipelineConfig,
+    VaeDecodeOptions,
+    vram_reserve_bytes,
+)
+from tests.longrun import common
+from tests.longrun.common import MIB, record
+
+
+@dataclass(frozen=True)
+class Case:
+    width: int
+    count: int
+    batch: int
+    options: VaeDecodeOptions = field(default_factory=VaeDecodeOptions)
+
+    def batches(self, size: int) -> list[int]:
+        return [min(size, self.count - offset) for offset in range(0, self.count, size)]
+
+
+# 16 GiB gfx1201 的验收值。高度均为 1024，和被测的预算算法分开维护。
+CASES = {
+    "V1": Case(768, 4, 3),
+    "V2": Case(768, 6, 3),
+    "V3": Case(1024, 3, 2),
+    "V4": Case(1024, 4, 2),
+    "V5": Case(1024, 8, 8, VaeDecodeOptions(tiling=True)),
+    "V6": Case(1024, 3, 1, VaeDecodeOptions(parallel=False)),
+}
+
+
+class MeasuredK2T(K2TPipeline):
+    """沿用真实的采样、预算和重试路径，单独统计 VAE 已就位后的解码区间。"""
+
+    def _decode_batch(self, batch: list[LatentItem], cfg: PipelineConfig) -> list[Image.Image]:
+        self.attempts.append(len(batch))
+        images = super()._decode_batch(batch, cfg)
+        self.batches.append(len(images))
+        return images
+
+    def _decode_and_save(
+        self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
+    ) -> None:
+        self.attempts: list[int] = []
+        self.batches: list[int] = []
+        if self.pipe.vae.use_tiling != options.tiling or self.pipe.vae.use_slicing:
+            raise RuntimeError("VAE 分片或切片设置不符")
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_stats()
+        self.usable = max(0, torch.cuda.mem_get_info()[0] - vram_reserve_bytes())
+        try:
+            super()._decode_and_save(cfg, options, items)
+        finally:
+            after = torch.cuda.memory_stats()
+            self.retries = after["num_alloc_retries"] - before["num_alloc_retries"]
+            self.ooms = after["num_ooms"] - before["num_ooms"]
+            self.peak_alloc = round(after["allocated_bytes.all.peak"] / MIB, 1)
+            self.peak_reserved = round(after["reserved_bytes.all.peak"] / MIB, 1)
+
+    def status(self, case: Case) -> str:
+        if self.retries or self.ooms or self.attempts != self.batches:
+            return "FAIL"
+        if self.batches == case.batches(case.batch):
+            return "PASS"
+        # Windows 桌面也会消耗显存。预算偏低而正常缩批时，保留未覆盖的标记。
+        sample_mib = 1124 if case.options.tiling else (4125 if case.width == 768 else 5500)
+        capacity = max(1, self.usable // (sample_mib * MIB))
+        if capacity < case.batch and self.batches == case.batches(capacity):
+            return "LIMITED"
+        return "FAIL"
+
+
+def run_case(
+    engine: MeasuredK2T,
+    template: PipelineConfig,
+    mode: CompileMode,
+    root: Path,
+    label: str,
+    case: Case,
+    retry_interrupt: bool,
+) -> str:
+    cfg = common.job(replace(template, width=case.width, height=1024), root / label, case.count)
+    for attempt in range(2):
+        cfg.outdir.mkdir()
+        record(
+            root,
+            "begin",
+            case=cfg.outdir.name,
+            tiling=case.options.tiling,
+            parallel=case.options.parallel,
+            expected=case.batches(case.batch),
+        )
+        start = time.monotonic()
+        try:
+            engine.dispatch_pipeline(cfg, case.options)
+            break
+        except KeyboardInterrupt:
+            record(root, "interrupted", case=cfg.outdir.name)
+            if not retry_interrupt or attempt:
+                raise
+        # 离开 except 后再清理，避免回溯持有旧权重。保留中断现场。
+        engine.close()
+        engine.init_pipeline(
+            cfg.model_id, OffloadStrategy.ASYM, mode, cfg.loras, fp8_gemm=cfg.fp8_gemm
+        )
+        cfg = replace(cfg, outdir=root / (label + "-retry"))
+    elapsed = time.monotonic() - start
+    common.verify(cfg)
+    status = engine.status(case)
+    record(
+        root,
+        "decode",
+        case=cfg.outdir.name,
+        status=status,
+        seconds=round(elapsed, 3),
+        usable_mib=round(engine.usable / MIB, 1),
+        attempts=engine.attempts,
+        batches=engine.batches,
+        alloc_peak_mib=engine.peak_alloc,
+        reserved_peak_mib=engine.peak_reserved,
+        retries=engine.retries,
+        ooms=engine.ooms,
+    )
+    return status
+
+
+def main() -> int:
+    p = common.parser(__doc__ or "", rounds=1)
+    p.add_argument("--cases", choices=list(CASES), nargs="+", default=list(CASES))
+    p.add_argument(
+        "--retry-interrupt", action="store_true", help="每例首次 Ctrl-C 后在本进程重新加载并重跑"
+    )
+    args = p.parse_args()
+    if len(set(args.cases)) != len(args.cases):
+        p.error("用 --rounds 重复执行，--cases 不能重复")
+    cfg = common.template(args.k2t, ModelType.K2T)
+    for name in args.cases:
+        case = CASES[name]
+        print(
+            f"{name} {case.width}×1024 count={case.count} tiling={case.options.tiling} "
+            f"parallel={case.options.parallel} 目标={case.batches(case.batch)}"
+        )
+    if args.dry_run:
+        return 0
+    if torch.version.hip is None:
+        p.error("这组 VAE 批量基准针对 ROCm")
+    root = common.start("vae", args)
+    engine = MeasuredK2T()
+    results = []
+    try:
+        engine.init_pipeline(
+            cfg.model_id, OffloadStrategy.ASYM, args.compile, cfg.loras, fp8_gemm=cfg.fp8_gemm
+        )
+        for i in range(1, args.rounds + 1):
+            for name in args.cases:
+                results.append(
+                    run_case(
+                        engine,
+                        cfg,
+                        args.compile,
+                        root,
+                        f"{i:03}-{name}",
+                        CASES[name],
+                        args.retry_interrupt,
+                    )
+                )
+    except Exception:
+        logging.getLogger(__name__).exception("VAE 长测失败")
+        raise
+    finally:
+        engine.close()
+    record(
+        root,
+        "summary",
+        passed=results.count("PASS"),
+        failed=results.count("FAIL"),
+        limited=results.count("LIMITED"),
+    )
+    return 1 if "FAIL" in results else 3 if "LIMITED" in results else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

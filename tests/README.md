@@ -4,7 +4,7 @@
 
 ```bash
 python -B -m unittest discover -v
-python -B -m unittest tests.test_k2t_vae -v
+python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 ```
 
 | 文件 | 覆盖范围 |
@@ -13,3 +13,68 @@ python -B -m unittest tests.test_k2t_vae -v
 | `test_lora.py`、`test_lora_models.py` | 配置、校验、会话复用、PEFT 和强度更新 |
 | `test_pipeline.py`、`test_vram.py` | 卸载、编译、管线生命周期、归档和显存准入 |
 | `test_k2t_vae.py` | 解码预算、缩批上限、异常传播和缓存清理 |
+| `test_longrun.py` | 用模拟设备验证下面两个入口的调度和判定 |
+
+## 实卡长测
+
+Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。默认使用 ASYM、`--compile default`。
+加 `--dry-run` 可只预览计划，加 `--compile none` 可做不编译的对照。
+
+默认读取根目录的 `k2t.toml` 和 `default.toml`，可用 `--k2t` 和切换测试的 `--zit` 另选模板。
+沿用权重、步数、LoRA 和 `fp8_gemm`，只取第一条展开后的提示词。每例从首个 seed 开始连续编号，缺省从 42 开始。
+每次在 `outputs/` 下新建独立目录，可用 `--outdir` 更换父目录。脚本不写回模板，不使用模板的输出目录和前缀。
+
+每例检查 PNG 文件清单、可读性、尺寸、归档的推理配置和实际种子。查看 `engine.log` 和逐行写入的
+`results.jsonl`。日志和归档可能包含本地路径及提示词。异常会以非零状态退出，已写入的记录和图片保留。
+
+### W9 · K2T VAE
+
+```bash
+python -B -m tests.longrun.vae
+python -B -m tests.longrun.vae --cases V1 V3 --rounds 3
+```
+
+每轮完整执行 28 张。复用同一条 K2T 管线，每例重新采样并按实际可用显存选择解码批量。
+以下目标基于 16 GiB gfx1201 和 ROCm 的 BF16 VAE。
+
+| 用例 | 分辨率 | 张数 | 模式 | 目标批次 |
+| --- | --- | ---: | --- | --- |
+| V1 | 768×1024 | 4 | 整图 | 3+1 |
+| V2 | 768×1024 | 6 | 整图 | 3+3 |
+| V3 | 1024×1024 | 3 | 整图 | 2+1 |
+| V4 | 1024×1024 | 4 | 整图 | 2+2 |
+| V5 | 1024×1024 | 8 | 分片 | 8 |
+| V6 | 1024×1024 | 3 | 整图，关闭并行 | 1+1+1 |
+
+`decode` 记录的峰值和分配器计数仅覆盖 VAE 就位后至解码保存结束的区间。
+`attempts` 含失败的解码尝试，`batches` 只含成功的批次。按以下规则汇总退出码。
+
+- `0 PASS` 全部达到目标，没有分配器重试、OOM 或解码重试。
+- `3 LIMITED` 没有失败，但可用预算不足，至少一例按预算选择了更小批量。需空出显存后复验。
+- `1 FAIL` 批次异常、重试或 OOM。即使缩批后保存成功，也会报告这次回归。
+
+手动复现中断时运行以下命令。在 V1 正式采样、V3 阶段四各按一次 Ctrl-C。
+本选项只处理每例派发期间的首次中断，在同一进程释放并重新加载管线，改用 `-retry` 子目录重跑。
+重跑时再次中断会退出。检查 `interrupted` 事件确认确实触发过中断。
+
+```bash
+python -B -m tests.longrun.vae --cases V1 V3 --retry-interrupt
+```
+
+### W10 · ZIT 与 K2T 切换
+
+```bash
+python -B -m tests.longrun.switch
+python -B -m tests.longrun.switch --rounds 10 --max-rss-growth-mib 512
+```
+
+一个进程、一个 `PipelineSession`。每轮依次运行 ZIT 和 K2T，各按模板分辨率生成一张，默认五轮。
+由会话自动切换，最后显式关闭。每轮应有两条 `run` 和两条 `close`，可按 `case` 关联。
+
+- `run` 包含切换、加载、预热、推理及保存的总耗时，以及区间显存峰值和分配器计数。
+- `close` 在旧管线回收后、下一条管线加载前记录主进程 RSS 和分配器占用、预留量。
+  `live_dit_bytes` 是弱引用仍存活的 DiT 参数字节数，不能与 RSS 相加。
+- 第一轮含首次加载和编译。从第二轮开始，各模型独立记录回收后的 RSS 基线。
+  默认只报告 RSS 变化。可按机器实测指定增长上限，示例的 512 MiB 仅作演示，至少运行三轮才可设置。
+- 旧 DiT 参数仍存活、RSS 超出指定上限或回收次数不符时退出码为 1。否则为 0。
+  单独查看显存和 RSS 趋势，主进程 RSS 不含编译子进程。
