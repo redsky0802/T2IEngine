@@ -316,6 +316,10 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         torch.cuda.synchronize()
         return cast("list[Image.Image]", images)
 
+    def _vae_retry_size(self, size: int, error: RuntimeError, *, retrying: bool) -> int | None:
+        """返回失败批次的重试张数，None 表示原样抛出异常。"""
+        return size // 2 if isinstance(error, torch.cuda.OutOfMemoryError) else None
+
     def _decode_and_save(
         self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
     ) -> None:
@@ -329,22 +333,33 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         with ThreadPoolExecutor(max_workers=workers) as pool, torch.inference_mode():
             offset = 0
             batch_no = 0
+            retrying = False
             while offset < count:
                 start = time.time()
                 batch = items[offset : offset + batch_size]
                 try:
                     images = self._decode_batch(batch, cfg)
-                except torch.cuda.OutOfMemoryError:
+                except RuntimeError as exc:
                     if len(batch) == 1:
                         raise
+                    smaller = self._vae_retry_size(len(batch), exc, retrying=retrying)
+                    if smaller is None or not 0 < smaller < len(batch):
+                        raise
+                    reason = (
+                        "显存不足" if isinstance(exc, torch.cuda.OutOfMemoryError) else str(exc)
+                    )
+                    logger.warning(
+                        "VAE 解码 %d 张失败 (%s)，改用 %d 张重试", len(batch), reason, smaller
+                    )
+                    batch_size = smaller
                     images = None
                 if images is None:
                     # 离开 except 后回溯才会释放失败批次的张量。仅重试未保存的潜变量。
-                    batch_size = len(batch) // 2
-                    logger.warning("VAE 解码 %d 张显存不足，改用 %d 张重试", len(batch), batch_size)
+                    retrying = True
                     vacuum_memory()
                     continue
 
+                retrying = False
                 offset += len(batch)
                 batch_no += 1
                 logger.debug(

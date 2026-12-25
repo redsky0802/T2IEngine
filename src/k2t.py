@@ -101,13 +101,28 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         height, width = self._decode_size(cfg)
         tile_h = min(height, vae.tile_sample_min_height) if tiling else height
         tile_w = min(width, vae.tile_sample_min_width) if tiling else width
-        # 参考 ComfyUI 的 Wan 2.1 短序列解码系数。K2T 为单帧，1024² BF16
-        # 估算 4400 MiB，gfx1201 / ROCm 10.2 实测扣除 VAE 基线后为 4232 MiB。
-        elements = 2200 * tile_h * tile_w
-        if (tile_h, tile_w) != (height, width):
+        tiled = (tile_h, tile_w) != (height, width)
+        # ComfyUI 的 2200 接近单帧 allocated 增量。gfx1201 / ROCm 10.2 整图
+        # 768×1024 每张 reserved 增量约 3921–4118 MiB，1024² 单张约 5244 MiB。
+        # 按实测上沿取 2750，BF16 分别预算 4125 和 5500 MiB。分片单独估算。
+        coefficient = 2750 if torch.version.hip is not None and not tiled else 2200
+        elements = coefficient * tile_h * tile_w
+        if tiled:
             # Qwen 保留重叠分片（面积约为全图的 16/9）、拼好的行和最终 RGB 图。
             elements += 4 * 3 * height * width
         return vae_batch_size_for_budget(count, elements * vae.dtype.itemsize)
+
+    def _vae_retry_size(self, size: int, error: RuntimeError, *, retrying: bool) -> int | None:
+        rocm = torch.version.hip is not None
+        if isinstance(error, torch.cuda.OutOfMemoryError) or (
+            rocm and str(error) == "miopenStatusAllocFailed"
+        ):
+            # 小批量逐张回退，避免 3 张失败就直接退回单张。
+            return size - 1 if size <= 4 else (size + 1) // 2
+        # MIOpen 的未知错误无法确认是 OOM。同一批只允许一次缩批探测。
+        if rocm and not retrying and str(error) == "miopenStatusUnknownError":
+            return (size + 1) // 2
+        return None
 
     def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
         z = self.pipe._unpack_latents(latents, *self._decode_size(cfg))
