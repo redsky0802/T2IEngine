@@ -4,6 +4,8 @@ import logging
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -63,6 +65,26 @@ class MeasuredK2T(K2TPipeline):
         self.batches.append(len(images))
         return images
 
+    def _vae_batch_size(
+        self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
+    ) -> int:
+        # 桌面显存波动可能让相邻两次查询跨过选批门槛。只记录引擎选批时的
+        # 实际读数，原样返回驱动结果。验收仍使用独立的批量基准。
+        read = torch.cuda.mem_get_info
+        readings: list[int] = []
+
+        def observe(*args: Any, **kwargs: Any) -> tuple[int, int]:
+            result = read(*args, **kwargs)
+            readings.append(result[0])
+            return result
+
+        with patch.object(torch.cuda, "mem_get_info", new=observe):
+            size = super()._vae_batch_size(count, sample, cfg, tiling)
+        if len(readings) != 1:
+            raise RuntimeError(f"自动选批期间读取显存 {len(readings)} 次，无法确定选批依据")
+        self.usable = max(0, readings[0] - vram_reserve_bytes())
+        return size
+
     def _decode_and_save(
         self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
     ) -> None:
@@ -73,7 +95,9 @@ class MeasuredK2T(K2TPipeline):
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         before = torch.cuda.memory_stats()
-        self.usable = max(0, torch.cuda.mem_get_info()[0] - vram_reserve_bytes())
+        if not options.parallel or len(items) <= 1:
+            # 串行解码跳过自动选批，单独记录本例的可用量。
+            self.usable = max(0, torch.cuda.mem_get_info()[0] - vram_reserve_bytes())
         try:
             super()._decode_and_save(cfg, options, items)
         finally:

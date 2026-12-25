@@ -3,6 +3,7 @@
 import io
 import json
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 from typing import Any
@@ -117,11 +118,34 @@ test = "a {red,blue} tram"
 
     def test_vae_matrix(self) -> None:
         self.vae_pipe()
-        with patch.object(sys, "argv", ["vae", "--compile", "none"]):
+        # V6 不走自动选批，也应记录自己的显存读数。
+        readings = [16 << 30] * 5 + [10 << 30]
+        with (
+            patch.object(sys, "argv", ["vae", "--compile", "none"]),
+            patch.object(torch.cuda, "mem_get_info", side_effect=[(n, 16 << 30) for n in readings]),
+        ):
             self.assertEqual(vae.main(), 0)
+        self.assertEqual(self.events("decode")[-1]["usable_mib"], 9 * 1024)
         self.assertEqual(
             [r["batches"] for r in self.events("decode")],
             [[3, 1], [3, 3], [2, 1], [2, 2], [8], [1, 1, 1]],
+        )
+
+    def test_vae_budget_boundary(self) -> None:
+        self.vae_pipe()
+        # V1 的三张门槛恰为 12375 MiB。两轮间空闲量下降 1 MiB。
+        readings = [((n + 1024) * common.MIB, 16 << 30) for n in (12375, 12374)]
+        args = ["vae", "--cases", "V1", "--compile", "none", "--rounds", "2"]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(torch.cuda, "mem_get_info", side_effect=readings * 2) as mem,
+        ):
+            self.assertEqual(vae.main(), 3)
+            self.assertIs(torch.cuda.mem_get_info, mem)
+            self.assertEqual(mem.call_count, 2)
+        self.assertEqual(
+            [(r["usable_mib"], r["batches"], r["status"]) for r in self.events("decode")],
+            [(12375, [3, 1], "PASS"), (12374, [2, 2], "LIMITED")],
         )
 
     def test_interrupted_case(self) -> None:
@@ -147,9 +171,8 @@ test = "a {red,blue} tram"
         self.assertEqual(self.events("decode")[0]["case"], "001-V1-retry")
         self.assertTrue((self.root / "001-V1" / "k2t.toml").exists())
 
-    def test_vae_recovery_is_reported(self) -> None:
-        self.vae_pipe()
-        # 对首个三张批次注入 MIOpen 异常。恢复成功也不能算正常批量通过。
+    def fail_decode(self, at: int, make_error: Callable[[], BaseException]) -> list[int]:
+        """在指定批次注入一次异常，记录跨重试、重载的全部尝试。"""
         original = K2TPipeline._decode_batch
         attempts: list[int] = []
 
@@ -157,12 +180,37 @@ test = "a {red,blue} tram"
             engine: K2TPipeline, batch: list[LatentItem], cfg: PipelineConfig
         ) -> list[Image.Image]:
             attempts.append(len(batch))
-            if len(attempts) == 1:
-                raise RuntimeError("miopenStatusUnknownError")
+            if len(attempts) == at:
+                raise make_error()
             return original(engine, batch, cfg)
 
+        self.enterContext(patch.object(K2TPipeline, "_decode_batch", new=decode))
+        return attempts
+
+    def test_interrupted_decode(self) -> None:
+        pipe = self.vae_pipe()
+        attempts = self.fail_decode(2, KeyboardInterrupt)
+        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(vae.main(), 0)
+        self.assertEqual(attempts, [2, 1, 2, 1])
+        self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
+        self.assertEqual([r["case"] for r in self.events("interrupted")], ["001-V3"])
+        (row,) = self.events("decode")
+        self.assertEqual(
+            (row["case"], row["attempts"], row["status"]), ("001-V3-retry", [2, 1], "PASS")
+        )
+        # 中断时第一批已经进入保存队列，重跑应使用独立目录，保留原始现场。
+        self.assertEqual(
+            sorted(p.name for p in (self.root / "001-V3").glob("*.png")),
+            ["k2t-42-sample.png", "k2t-43-sample.png"],
+        )
+
+    def test_vae_recovery_is_reported(self) -> None:
+        self.vae_pipe()
+        # 对首个三张批次注入 MIOpen 异常。恢复成功也不能算正常批量通过。
+        self.fail_decode(1, lambda: RuntimeError("miopenStatusUnknownError"))
         with (
-            patch.object(K2TPipeline, "_decode_batch", new=decode),
             patch.object(sys, "argv", ["vae", "--cases", "V1", "--compile", "none"]),
             self.assertLogs("pipeline", "WARNING"),
         ):
