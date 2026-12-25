@@ -11,7 +11,7 @@ import time
 from abc import abstractmethod
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
@@ -52,17 +52,19 @@ LatentItem = tuple[int, str, torch.Tensor]
 
 
 @contextmanager
-def _resident(*modules: torch.nn.Module) -> Iterator[None]:
+def _resident(*modules: torch.nn.Module, collect: bool = True) -> Iterator[None]:
     """仅用于手动卸载。阶段中断或部分加载失败时也要迁回 CPU。"""
     try:
         for module in modules:
             module.to("cuda")
-        vacuum_memory()
+        if collect:
+            vacuum_memory()
         yield
     finally:
         for module in modules:
             module.to("cpu")
-        vacuum_memory()
+        if collect:
+            vacuum_memory()
 
 
 @contextmanager
@@ -224,6 +226,11 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             # 归档用实际摘要，不把未指定摘要的输入配置锁定到这次加载的文件。
             cfg = copy(cfg)
             cfg.loras = checked
+        if cfg.precompute_text and self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+            # Accelerate 需要从完整的 DiT 入口触发卸载钩子。归档实际执行的路径。
+            logger.info("%s 使用逐步文本融合", self.strategy.name)
+            cfg = copy(cfg)
+            cfg.precompute_text = False
         if vae_options.tiling:
             self.pipe.vae.enable_tiling()
         else:
@@ -269,7 +276,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             stage = _resident(pipe.transformer, pipe.vae)
         else:
             stage = nullcontext()
-        with stage:
+        with self._prepare_sampling(cfg, prompts), stage:
             items = self._run_sampling(cfg, prompts, asym)
             del prompts
         if not manual:
@@ -279,6 +286,12 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             logger.info("阶段三: Transformer 已卸载，加载 VAE")
             with _resident(pipe.vae):
                 self._decode_and_save(cfg, options, items)
+
+    def _prepare_sampling(
+        self, cfg: PipelineConfig, prompts: list[tuple[str, PromptT]]
+    ) -> AbstractContextManager[None]:
+        """在编码器卸载后、采样组件就位前准备本次任务的条件。"""
+        return nullcontext()
 
     def _run_sampling(
         self, cfg: PipelineConfig, prompts: list[tuple[str, PromptT]], asym: bool

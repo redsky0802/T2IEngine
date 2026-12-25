@@ -105,6 +105,8 @@ class PipelineTests(PipelineCase):
         embeds = torch.randn(1, 4, 12, 16, dtype=torch.bfloat16)
         for strategy in OffloadStrategy:
             with self.subTest(strategy=strategy):
+                managed = strategy in (OffloadStrategy.SEQ, OffloadStrategy.MODULE)
+                self.cfg.precompute_text = managed
                 engine = BasePipeline.create(ModelType.K2T)
                 assert isinstance(engine, K2TPipeline)
                 pipe = MagicMock()
@@ -131,6 +133,9 @@ class PipelineTests(PipelineCase):
                     engine.init_pipeline("local", strategy, CompileMode.NONE)
                     engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(tiling=True))
                     engine.close()
+                archived = tomllib.loads((self.cfg.outdir / f"{self.cfg.prefix}.toml").read_text())
+                self.assertFalse(archived["model"]["precompute_text"])
+                self.assertEqual(self.cfg.precompute_text, managed)
                 pipe.transformer.set_attention_backend.assert_called_once_with("native")
                 pipe.vae.enable_tiling.assert_called_once()
                 pipe.encode_prompt.assert_called_once_with(prompt="one")
@@ -287,6 +292,19 @@ class PipelineTests(PipelineCase):
             session.close()
             session.close()
             last.close.assert_called_once()
+
+    def test_text_precompute_config(self) -> None:
+        with self.assertRaisesRegex(ValueError, "precompute_text"):
+            PipelineConfig.from_toml_dict({"model": {"precompute_text": True}})
+        with self.assertRaisesRegex(TypeError, "precompute_text"):
+            PipelineConfig.from_toml_dict(
+                {"model": {"model_type": "k2t", "precompute_text": "true"}}
+            )
+        cfg = PipelineConfig.from_toml_dict({"model": {"model_type": "k2t"}})
+        self.assertFalse(cfg.precompute_text)
+        cfg.precompute_text = True
+        self.assertTrue(PipelineConfig.from_toml_dict(cfg.to_toml_dict()).precompute_text)
+        self.assertNotIn("precompute_text", PipelineConfig().to_toml_dict()["model"])
 
     def test_fp8_gemm_config_and_session(self) -> None:
         for model in ({"fp8_gemm": True}, {"model_type": "k2t", "fp8_gemm": "false"}):

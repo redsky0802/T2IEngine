@@ -10,6 +10,7 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 | 文件 | 覆盖范围 |
 | --- | --- |
 | `test_models.py`、`test_k2t.py`、`test_k2t_fp8.py` | 权重打包、回读、采样、FP8 和编译引用释放 |
+| `test_k2t_text.py` | 文本预计算、掩码、热身和多种子复用、LoRA 强度切换与中断恢复 |
 | `test_lora.py`、`test_lora_models.py` | 配置、校验、会话复用、PEFT 和强度更新 |
 | `test_pipeline.py`、`test_vram.py` | 卸载、编译、管线生命周期、归档和显存准入 |
 | `test_k2t_vae.py` | 解码预算、缩批上限、异常传播和缓存清理 |
@@ -21,7 +22,7 @@ Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。默认使�
 加 `--dry-run` 可只预览计划，加 `--compile none` 可做不编译的对照。
 
 默认读取根目录的 `k2t.toml` 和 `default.toml`，可用 `--k2t` 和切换测试的 `--zit` 另选模板。
-沿用权重、步数、LoRA 和 `fp8_gemm`，只取第一条展开后的提示词。每例从首个 seed 开始连续编号，缺省从 42 开始。
+沿用权重、步数、LoRA、`fp8_gemm` 和 `precompute_text`，只取第一条展开后的提示词。每例从首个 seed 开始连续编号，缺省从 42 开始。
 每次在 `outputs/` 下新建独立目录，可用 `--outdir` 更换父目录。脚本不写回模板，不使用模板的输出目录和前缀。
 
 每例检查 PNG 文件清单、可读性、尺寸、归档的推理配置和实际种子。查看 `engine.log` 和逐行写入的

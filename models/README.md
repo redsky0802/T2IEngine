@@ -64,6 +64,27 @@ K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。�
 
 ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批解码。`--no-vae-parallel` 可切换为逐张解码。`--vae-tiling` 使用 VAE 自带的分片参数。
 
+### 预计算文本融合
+
+在 `[model]` 中设置 `precompute_text = true`。仓库的 `k2t.toml` 已开启。
+其他配置如果省略该字段，保留逐步融合。这个选项适用于原版和 scaled v2，
+与 `fp8_gemm` 相互独立。独立的 Diffusers Pipeline 仍逐步融合。
+
+每次运行在应用当前 LoRA 强度后，逐条执行 `text_fusion` 和 `txt_in`。保留全部文本位置、
+原始布尔 mask 和 RoPE 位置。融合结果缓存在 CPU，仅本次预热和全部 seed 共用。
+每次派发重新计算，切换开关时可复用管线，但两种输入形状可能各编译一份图。
+
+- ASYM、TEXT 在编码器卸载后单独迁入文本融合权重，采样前迁回 CPU。
+  显存预检仍按完整 DiT 权重估算，实际采样阶段的驻留量可查看 `DEBUG_LOG=1`。
+- NONE 保持所有权重驻留，只省去重复计算。
+- MODULE、SEQ 仍由 Accelerate 处理完整的 DiT，自动使用逐步融合并归档为 `false`。
+
+对照时使用同一套 v2 权重、分辨率、seed、步数、LoRA 和 GEMM 设置。
+先用 `--compile none` 比较输出，再用 `--compile default` 分别预热，两次都记录
+文本预计算用时、每张潜变量就绪耗时和整轮用时。编译器可能改变舍入顺序。
+
+### 从仓库加载
+
 在仓库根目录使用 Python 加载混合精度成品时，可以直接调用以下函数。在 `src/` 中可从 `k2t_weights` 导入同名函数。
 
 ```python

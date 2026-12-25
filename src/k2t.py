@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import logging
 import math
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, cast
 
 import torch
 
-from config import FP8GemmError, ModelType, PipelineConfig
+from config import FP8GemmError, ModelType, OffloadStrategy, PipelineConfig
 from k2t_weights import load_k2t_pipeline
-from pipeline import DiffusersPipeline
+from pipeline import DiffusersPipeline, _resident
 from utils import vae_batch_size_for_budget
 
 if TYPE_CHECKING:
@@ -20,6 +23,17 @@ if TYPE_CHECKING:
 
 Prompt = tuple[torch.Tensor, torch.Tensor]
 logger = logging.getLogger(__name__)
+
+
+class _ProjectedText(torch.nn.Module):
+    """Krea2Pipeline.encode_prompt 要求四维输入，主干需要三维文本条件。"""
+
+    def forward(
+        self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if hidden_states.ndim != 4 or hidden_states.shape[2] != 1:
+            raise ValueError("预计算文本应为 [batch, tokens, 1, hidden]")
+        return hidden_states.squeeze(2)
 
 
 class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelType.K2T):
@@ -40,7 +54,9 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             except torch.cuda.OutOfMemoryError:
                 raise
             except (RuntimeError, ValueError) as exc:
-                raise FP8GemmError(f"FP8 GEMM 初始化失败，请检查设备或关闭 fp8_gemm。{exc}") from exc
+                raise FP8GemmError(
+                    f"FP8 GEMM 初始化失败，请检查设备或关闭 fp8_gemm。{exc}"
+                ) from exc
             logger.info("K2T 主干 | FP8 GEMM | %d 层 | E4M3 × E4M3 → BF16", count)
         else:
             pipe = load_k2t_pipeline(model_id)
@@ -57,6 +73,45 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
     def _encode_prompt(self, text: str) -> Prompt:
         embeds, mask = self.pipe.encode_prompt(prompt=text)
         return embeds.to(device="cpu", copy=True), mask.to(device="cpu", copy=True)
+
+    @contextmanager
+    def _prepare_sampling(
+        self, cfg: PipelineConfig, prompts: list[tuple[str, Prompt]]
+    ) -> Iterator[None]:
+        if not cfg.precompute_text:
+            yield
+            return
+
+        start = time.perf_counter()
+        dit = self.pipe.transformer
+        fusion, projection = dit.text_fusion, dit.txt_in
+        # ASYM / TEXT 的相邻阶段已负责回收，避免多做两轮全量 GC。NONE 已在推理设备上。
+        stage = (
+            _resident(fusion, projection, collect=False)
+            if self.strategy in (OffloadStrategy.ASYM, OffloadStrategy.TEXT)
+            else nullcontext()
+        )
+        with stage, torch.no_grad():
+            device = next(fusion.parameters()).device
+            for i, (key, (embeds, mask)) in enumerate(prompts):
+                # 与 Krea2Transformer2DModel.forward 一致。保留 PAD、有效后缀和完整序列长度。
+                x = fusion(embeds.to(device), attention_mask=mask.to(device)[:, None, None, :])
+                projected = projection(x).unsqueeze(2).to(device="cpu", copy=True)
+                prompts[i] = key, (projected, mask)
+                del x, embeds
+        logger.info(
+            "文本融合预计算完成 | %d 条 | 耗时 %.2fs", len(prompts), time.perf_counter() - start
+        )
+
+        # 继续使用上游的时间步、联合掩码、RoPE 和采样器。图只接收当前提示词的张量。
+        # 手动卸载时这两组权重留在 CPU，待主干迁回后再恢复，供下次更改 LoRA 强度。
+        try:
+            dit.set_submodule("text_fusion", _ProjectedText())
+            dit.set_submodule("txt_in", torch.nn.Identity())
+            yield
+        finally:
+            dit.set_submodule("text_fusion", fusion)
+            dit.set_submodule("txt_in", projection)
 
     def _sample(
         self,

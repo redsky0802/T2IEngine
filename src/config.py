@@ -148,6 +148,7 @@ class PipelineConfig:
     )
     loras: tuple[LoraSpec, ...] = ()
     fp8_gemm: bool = False
+    precompute_text: bool = False
     # 内部运行态记录：通过命名回调收集实际执行的随机种子
     _executed_seeds: list[int] = field(default_factory=list, init=False, repr=False)
 
@@ -174,6 +175,7 @@ class PipelineConfig:
         }
         if self.model_type == ModelType.K2T:
             data["model"]["fp8_gemm"] = self.fp8_gemm
+            data["model"]["precompute_text"] = self.precompute_text
         if self.loras:
             data["loras"] = [spec.to_dict() for spec in self.loras]
         return data
@@ -202,6 +204,12 @@ class PipelineConfig:
         if fp8_gemm and model_type != ModelType.K2T:
             raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
 
+        precompute_text = model_data.get("precompute_text", False)
+        if not isinstance(precompute_text, bool):
+            raise TypeError("model.precompute_text 必须为布尔值")
+        if precompute_text and model_type != ModelType.K2T:
+            raise ValueError("precompute_text 仅支持 K2T")
+
         outdir_val: Any = gen_data.get("outdir")
         outdir_path: Path = (
             Path(outdir_val)
@@ -227,6 +235,7 @@ class PipelineConfig:
             model_type=model_type,
             model_id=str(model_data.get("model_id") or default_inst.model_id),
             fp8_gemm=fp8_gemm,
+            precompute_text=precompute_text,
             width=int(gen_data.get("width") or default_inst.width),
             height=int(gen_data.get("height") or default_inst.height),
             count=int(gen_data.get("count") or default_inst.count),
