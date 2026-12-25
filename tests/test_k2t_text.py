@@ -1,8 +1,12 @@
 """对照官方逐步融合与预计算。使用真实的微型 DiT、采样器和 PEFT。"""
 
+import gc
+import os
 import unittest
+import weakref
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +17,7 @@ from safetensors.torch import save_file
 from models import pack_k2t
 from models.k2t_fp8 import enable_fp8_gemm
 from tests.engine import (
+    CompiledLoraScales,
     CompileMode,
     K2TPipeline,
     LoraSpec,
@@ -113,6 +118,44 @@ class K2TTextTests(unittest.TestCase):
                 (self.root / "False-42-a.png").read_bytes(),
             )
 
+    def test_text_compile_lifetime(self) -> None:
+        for mode in CompileMode:
+            with (
+                self.subTest(mode=mode),
+                patch.object(torch.nn.Module, "compile") as trunk,
+                patch.object(torch, "compile", side_effect=lambda fn, **kw: fn) as text,
+            ):
+                self.engine.init_pipeline(str(self.scaled), OffloadStrategy.ASYM, mode)
+                off = replace(self.cfg, precompute_text=False)
+                with self.engine._prepare_sampling(off, self.prompts.copy()):
+                    text.assert_not_called()
+                for _ in range(2):
+                    with self.engine._prepare_sampling(self.cfg, self.prompts.copy()):
+                        pass
+                if mode == CompileMode.NONE:
+                    text.assert_not_called()
+                else:
+                    text.assert_called_once()
+                    self.assertEqual(text.call_args.kwargs, trunk.call_args.kwargs)
+                self.engine.close()
+                self.assertIsNone(self.engine._compiled_text)
+
+    @unittest.skipUnless(os.getenv("T2I_TEST_INDUCTOR") == "1", "需显式启用 CPU Inductor")
+    def test_inductor_precompute(self) -> None:
+        # CompileCounter 只验证图捕获。真实 Inductor 才能覆盖 BF16 融合后的舍入差异。
+        self.engine.init_pipeline(str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT)
+        self.engine.pipe.set_progress_bar_config(disable=True)
+        refs = [weakref.ref(p) for p in self.engine.pipe.transformer.parameters()]
+        self.cfg.seeds = [42]
+        with torch._dynamo.config.patch(specialize_float=True):
+            expected = self.samples(False)
+            for enabled in (True, True, False):
+                for ref, got in zip(expected, self.samples(enabled), strict=True):
+                    self.assertTrue(torch.equal(ref.view(torch.uint8), got.view(torch.uint8)))
+        self.engine.close()
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
     def test_projector_update(self) -> None:
         from torch._dynamo.testing import CompileCounter
 
@@ -122,7 +165,6 @@ class K2TTextTests(unittest.TestCase):
         self.engine.init_pipeline(str(self.scaled), OffloadStrategy.TEXT, CompileMode.NONE, (spec,))
         pipe = self.engine.pipe
         pipe.set_progress_bar_config(disable=True)
-        dit = pipe.transformer
         self.cfg.seeds = [42]
         a = self.samples(False)
         changed = replace(spec, weight=0.75)
@@ -130,9 +172,20 @@ class K2TTextTests(unittest.TestCase):
         b = self.samples(False)
         self.assertFalse(torch.equal(a[0], b[0]))
         counter = CompileCounter()
-        dit.compile(backend=counter, fullgraph=True, dynamic=True)
-        for adapter, expected in ((spec, a), (changed, b), (spec, a)):
-            set_lora_weights(pipe, (adapter,))
-            for ref, got in zip(expected, self.samples(True), strict=True):
-                self.assertTrue(torch.equal(ref, got))
-            self.assertEqual(counter.frame_count, 1)
+        with (
+            patch.object(torch, "compile", new=partial(torch.compile, backend=counter)),
+            patch(
+                "pipeline.CompiledLoraScales",
+                new=lambda dit, specs, **kw: CompiledLoraScales(dit, specs, device="cpu"),
+            ),
+            torch._dynamo.config.patch(specialize_float=True),
+        ):
+            self.engine.init_pipeline(
+                str(self.scaled), OffloadStrategy.TEXT, CompileMode.DEFAULT, (spec,)
+            )
+            self.engine.pipe.set_progress_bar_config(disable=True)
+            for adapter, expected in ((spec, a), (changed, b), (spec, a)):
+                set_lora_weights(self.engine.pipe, (adapter,), self.engine._lora_scales)
+                for ref, got in zip(expected, self.samples(True), strict=True):
+                    self.assertTrue(torch.equal(ref, got))
+                self.assertEqual(counter.frame_count, 2)  # 文本和主干各一张图

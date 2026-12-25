@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, NotRequired, TypedDict, TypeVar, cast
 
 import torch
 
@@ -49,6 +49,12 @@ ENABLE_PROFILING = os.environ.get("DEBUG_PROFILE", "0") == "1"
 PipeT = TypeVar("PipeT", bound="DiffusionPipeline")
 PromptT = TypeVar("PromptT")
 LatentItem = tuple[int, str, torch.Tensor]
+
+
+class _CompileOptions(TypedDict):
+    mode: str
+    fullgraph: bool
+    dynamic: NotRequired[bool]
 
 
 @contextmanager
@@ -161,6 +167,14 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             raise
         logger.info("管线初始化完毕 | 总耗时 %.2fs", time.time() - start)
 
+    def _compile_options(self) -> _CompileOptions | None:
+        """主干和移出主干的子图共用同一档编译参数。"""
+        if self.compile_mode == CompileMode.DEFAULT:
+            return {"mode": "default", "fullgraph": False, "dynamic": True}
+        if self.compile_mode == CompileMode.EXTREME:
+            return {"mode": "reduce-overhead", "fullgraph": False}
+        return None
+
     def _configure_pipeline(self) -> None:
         pipe = self.pipe
         check_vram(pipe.text_encoder, pipe.transformer, pipe.vae, self.strategy)
@@ -179,15 +193,13 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             pipe.to("cpu")
         logger.debug("显存调度策略配置完成 | 耗时 %.2fs", time.time() - start)
 
-        if self.compile_mode == CompileMode.NONE:
+        options = self._compile_options()
+        if options is None:
             return
 
         # 原位编译保留模块身份，避免 Accelerate 在包装器和原模块上重复挂钩。
         start = time.time()
-        if self.compile_mode == CompileMode.DEFAULT:
-            pipe.transformer.compile(mode="default", fullgraph=False, dynamic=True)
-        elif self.compile_mode == CompileMode.EXTREME:
-            pipe.transformer.compile(mode="reduce-overhead", fullgraph=False)
+        pipe.transformer.compile(**options)
         logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
 
     def _release_pipeline(self, pipe: PipeT) -> None:

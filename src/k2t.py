@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, cast
 
@@ -22,7 +22,20 @@ if TYPE_CHECKING:
     from PIL import Image
 
 Prompt = tuple[torch.Tensor, torch.Tensor]
+TextProjector = Callable[
+    [torch.nn.Module, torch.nn.Module, torch.Tensor, torch.Tensor], torch.Tensor
+]
 logger = logging.getLogger(__name__)
+
+
+def _project_text(
+    fusion: torch.nn.Module,
+    projection: torch.nn.Module,
+    embeds: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    # 与 Krea2Transformer2DModel.forward 一致，保留 PAD 和有效后缀。
+    return projection(fusion(embeds, attention_mask=mask[:, None, None, :]))
 
 
 class _ProjectedText(torch.nn.Module):
@@ -38,6 +51,14 @@ class _ProjectedText(torch.nn.Module):
 
 class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelType.K2T):
     """原版和 scaled 共用 Krea2Pipeline 的文本模板与采样器。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._compiled_text: TextProjector | None = None
+
+    def _release_pipeline(self, pipe: Krea2Pipeline) -> None:
+        self._compiled_text = None
+        super()._release_pipeline(pipe)
 
     def _load_pipeline(self, model_id: str) -> Krea2Pipeline:
         if self._fp8_gemm:
@@ -85,6 +106,13 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         start = time.perf_counter()
         dit = self.pipe.transformer
         fusion, projection = dit.text_fusion, dit.txt_in
+        # 单独调用子模块会绕过 DiT 的编译入口，改变 BF16 中间结果的舍入。
+        # 两个模块显式传入，只缓存编译入口，每次派发都按当前 LoRA 强度计算。
+        if self._compiled_text is None:
+            options = self._compile_options()
+            if options is not None:
+                self._compiled_text = torch.compile(_project_text, **options)
+        project = self._compiled_text or _project_text
         # ASYM / TEXT 的相邻阶段已负责回收，避免多做两轮全量 GC。NONE 已在推理设备上。
         stage = (
             _resident(fusion, projection, collect=False)
@@ -94,9 +122,8 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         with stage, torch.no_grad():
             device = next(fusion.parameters()).device
             for i, (key, (embeds, mask)) in enumerate(prompts):
-                # 与 Krea2Transformer2DModel.forward 一致。保留 PAD、有效后缀和完整序列长度。
-                x = fusion(embeds.to(device), attention_mask=mask.to(device)[:, None, None, :])
-                projected = projection(x).unsqueeze(2).to(device="cpu", copy=True)
+                x = project(fusion, projection, embeds.to(device), mask.to(device))
+                projected = x.unsqueeze(2).to(device="cpu", copy=True)
                 prompts[i] = key, (projected, mask)
                 del x, embeds
         logger.info(

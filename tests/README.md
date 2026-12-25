@@ -16,6 +16,16 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 | `test_k2t_vae.py` | 解码预算、缩批上限、异常传播和缓存清理 |
 | `test_longrun.py` | 用模拟设备验证下面两个入口的调度和判定 |
 
+### K2T 文本预计算的编译对照
+
+默认单测检查编译参数、按需编译和 LoRA 调权后的图复用。下列可选测试还会使用
+CPU Inductor 编译微型 scaled v2 模型，需要本地 C++ 工具链。它对照两条提示词在
+反复切换预计算开关后的最终 BF16 潜变量，逐位比较，并检查关闭管线后参数能否释放。
+
+```bash
+T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
+```
+
 ## 实卡长测
 
 Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。默认使用 ASYM、`--compile default`。
