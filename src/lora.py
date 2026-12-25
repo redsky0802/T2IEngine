@@ -133,7 +133,7 @@ def _prepare_targets(dit: Any, state: dict[str, torch.Tensor]) -> set[str]:
 
             if not isinstance(base, ScaledLinear):
                 raise LoraError(f"不支持的 FP8 层 {target}")
-            # 自制 K2T ScaledLinear 以 BF16 做矩阵乘法。只提示 PEFT 分支的计算精度，
+            # 两种主干 GEMM 均输入、输出 BF16。这里只提示 PEFT 分支的计算精度，
             # FP8 权重必须与 FP32 scale 配套，禁止 fuse_lora() 或 merge_and_unload()。
             cast(Any, base).compute_dtype = torch.bfloat16
     return targets

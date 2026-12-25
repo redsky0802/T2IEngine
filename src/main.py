@@ -11,6 +11,7 @@ import zit  # noqa: F401  # 触发 ZitPipeline 子类注册
 from base import BasePipeline
 from config import (
     CompileMode,
+    FP8GemmError,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
@@ -62,6 +63,7 @@ class PipelineKey:
     strategy: OffloadStrategy
     compile_mode: CompileMode
     loras: tuple[tuple[str, str | None], ...]
+    fp8_gemm: bool
 
 
 class PipelineSession:
@@ -86,13 +88,17 @@ class PipelineSession:
     ) -> None:
         # 先验证归档校验值。强度可单独切换，文件、内容或顺序变化才重建管线。
         loras = verify_loras(cfg.loras)
-        key = PipelineKey(cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras))
+        key = PipelineKey(
+            cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras), cfg.fp8_gemm
+        )
         if self._pipe is None or self._key != key:
             # 在新实例的显存预检前释放旧权重。加载失败时不能命中旧缓存。
             self.close()
             self._pipe = BasePipeline.create(cfg.model_type)
             try:
-                self._pipe.init_pipeline(cfg.model_id, strategy, compile_mode, loras)
+                self._pipe.init_pipeline(
+                    cfg.model_id, strategy, compile_mode, loras, fp8_gemm=cfg.fp8_gemm
+                )
             except BaseException:
                 self.close()
                 raise
@@ -170,7 +176,7 @@ def main() -> None:
                 print()
                 logger.info("收到 EOF 信号，系统安全退出")
                 return
-            except LoraError as exc:
+            except (LoraError, FP8GemmError) as exc:
                 logger.error("%s", exc)
                 continue
             except KeyboardInterrupt:
@@ -180,7 +186,7 @@ def main() -> None:
                 continue
             # 退出 except 后，中断回溯不再持有模型及生成中的张量。
             session.close()
-    except (MemoryError, LoraError) as exc:
+    except (MemoryError, LoraError, FP8GemmError) as exc:
         logger.error("%s", exc)
         sys.exit(1)
     finally:

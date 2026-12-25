@@ -41,7 +41,7 @@ def tokenizer() -> AutoTokenizer:
     return cast(AutoTokenizer, Qwen2Tokenizer(vocab={"<|endoftext|>": 0, "a": 1}, merges=[]))
 
 
-def tiny_k2t(root: Path) -> Krea2Transformer2DModel:
+def tiny_k2t(root: Path, *, kv_heads: int = 1) -> Krea2Transformer2DModel:
     config = Qwen3VLConfig.from_dict(
         {
             "text_config": {
@@ -68,7 +68,7 @@ def tiny_k2t(root: Path) -> Krea2Transformer2DModel:
         num_layers=1,
         attention_head_dim=8,
         num_attention_heads=2,
-        num_key_value_heads=1,
+        num_key_value_heads=kv_heads,
         intermediate_size=32,
         timestep_embed_dim=8,
         text_hidden_dim=16,

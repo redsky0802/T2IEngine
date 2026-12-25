@@ -459,3 +459,27 @@ class PipelineTests(unittest.TestCase):
             session.close()
             session.close()
             last.close.assert_called_once()
+
+    def test_fp8_gemm_config_and_session(self) -> None:
+        for model in ({"fp8_gemm": True}, {"model_type": "k2t", "fp8_gemm": "false"}):
+            with self.assertRaisesRegex(ValueError, "fp8_gemm"):
+                PipelineConfig.from_toml_dict({"model": model})
+        cfg = PipelineConfig.from_toml_dict({"model": {"model_type": "k2t"}})
+        self.assertFalse(cfg.fp8_gemm)
+        cfg.outdir = self.cfg.outdir
+        session = PipelineSession()
+        self.addCleanup(session.close)
+        first, second = MagicMock(), MagicMock()
+        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions())
+        with patch.object(BasePipeline, "create", side_effect=[first, second]):
+            session.run(cfg, *args)
+            cfg.fp8_gemm = True
+            session.run(cfg, *args)
+            session.run(cfg, *args)
+        first.close.assert_called_once()
+        self.assertTrue(second.init_pipeline.call_args.kwargs["fp8_gemm"])
+        self.assertEqual(second.dispatch_pipeline.call_count, 2)
+        path = cfg.dump_toml()
+        assert path is not None
+        saved = tomllib.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(PipelineConfig.from_toml_dict(saved).fp8_gemm)

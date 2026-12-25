@@ -26,6 +26,10 @@ class ModelType(StrEnum):
     K2T = "k2t"  # Krea-2-Turbo
 
 
+class FP8GemmError(ValueError):
+    """所选模型、运行库或设备无法使用 FP8 GEMM。"""
+
+
 class OffloadStrategy(StrEnum):
     """硬件显存调度策略"""
 
@@ -143,6 +147,7 @@ class PipelineConfig:
         default_factory=lambda: {"base": "The quick brown fox jumps over the lazy dog."}
     )
     loras: tuple[LoraSpec, ...] = ()
+    fp8_gemm: bool = False
     # 内部运行态记录：通过命名回调收集实际执行的随机种子
     _executed_seeds: list[int] = field(default_factory=list, init=False, repr=False)
 
@@ -167,6 +172,8 @@ class PipelineConfig:
             },
             "prompts": self.prompts,
         }
+        if self.model_type == ModelType.K2T:
+            data["model"]["fp8_gemm"] = self.fp8_gemm
         if self.loras:
             data["loras"] = [spec.to_dict() for spec in self.loras]
         return data
@@ -188,6 +195,12 @@ class PipelineConfig:
                 model_type = default_inst.model_type
         else:
             model_type = default_inst.model_type
+
+        fp8_gemm = model_data.get("fp8_gemm", False)
+        if not isinstance(fp8_gemm, bool):
+            raise FP8GemmError("model.fp8_gemm 必须为布尔值")
+        if fp8_gemm and model_type != ModelType.K2T:
+            raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
 
         outdir_val: Any = gen_data.get("outdir")
         outdir_path: Path = (
@@ -213,6 +226,7 @@ class PipelineConfig:
         return cls(
             model_type=model_type,
             model_id=str(model_data.get("model_id") or default_inst.model_id),
+            fp8_gemm=fp8_gemm,
             width=int(gen_data.get("width") or default_inst.width),
             height=int(gen_data.get("height") or default_inst.height),
             count=int(gen_data.get("count") or default_inst.count),

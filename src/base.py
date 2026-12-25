@@ -46,6 +46,8 @@ class BasePipeline(ABC):
         strategy: OffloadStrategy,
         compile_mode: CompileMode,
         loras: tuple[LoraSpec, ...] = (),
+        *,
+        fp8_gemm: bool = False,
     ) -> None:
         """根据卸载策略加载模型权重并初始化内部管线实例"""
         raise NotImplementedError

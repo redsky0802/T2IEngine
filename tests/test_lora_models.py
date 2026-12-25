@@ -14,6 +14,7 @@ from diffusers.pipelines.z_image.pipeline_z_image import ZImagePipeline
 from safetensors.torch import save_file
 
 from models import pack_k2t
+from models.k2t_fp8 import enable_fp8_gemm
 from models.k2t_local import load_k2t_pipeline
 from models.k2t_scaled import BF16, FP8, ScaledLinear
 from tests.test_models import tiny_k2t
@@ -205,7 +206,7 @@ class LoraModelTests(unittest.TestCase):
     @torch.no_grad()
     def test_k2t_native_and_scaled(self) -> None:
         root, out = self.root / "base", self.root / "scaled"
-        tiny_k2t(root)
+        tiny_k2t(root, kv_heads=2)
         pack_k2t.pack(root, out, None, write=True, stats=False)
         target = "diffusion_model.blocks.0.attn.wq"
         a = self.adapter("a", _pair(target), 0.75)
@@ -227,10 +228,15 @@ class LoraModelTests(unittest.TestCase):
             torch.tensor([0.5]),
             torch.zeros(10, 3),
         )
-        for folder in (root, out):
-            with self.subTest(folder=folder):
+        cases = [(root, False), (out, False)]
+        if hasattr(torch.nn.functional, "scaled_mm"):
+            cases.append((out, True))
+        for folder, fp8 in cases:
+            with self.subTest(folder=folder, fp8=fp8):
                 pipe = load_k2t_pipeline(folder)
                 dit = pipe.transformer
+                if fp8:
+                    self.assertEqual(enable_fp8_gemm(dit), 8)
                 dit.set_attention_backend("native")
                 base = dit(*args, return_dict=False)[0]
                 q = dit.transformer_blocks[0].attn.to_q

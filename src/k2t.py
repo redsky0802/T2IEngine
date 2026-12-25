@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.nn.utils import parametrize
 
-from config import CompileMode, ModelType, PipelineConfig
+from config import CompileMode, FP8GemmError, ModelType, PipelineConfig
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline
 from utils import vae_batch_size_for_budget
@@ -19,13 +20,32 @@ if TYPE_CHECKING:
     from PIL import Image
 
 Prompt = tuple[torch.Tensor, torch.Tensor]
+logger = logging.getLogger(__name__)
 
 
 class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelType.K2T):
     """原版和 scaled 共用 Krea2Pipeline 的文本模板与采样器。"""
 
     def _load_pipeline(self, model_id: str) -> Krea2Pipeline:
-        pipe = load_k2t_pipeline(model_id)
+        if self._fp8_gemm:
+            try:
+                pipe = load_k2t_pipeline(model_id, scaled_only=True)
+            except ValueError as exc:
+                raise FP8GemmError(f"fp8_gemm 需要 K2T scaled 目录，{exc}") from exc
+
+            from models.k2t_fp8 import check_fp8_gemm, enable_fp8_gemm
+
+            try:
+                check_fp8_gemm("cuda")
+                count = enable_fp8_gemm(pipe.transformer)
+            except torch.cuda.OutOfMemoryError:
+                raise
+            except (RuntimeError, ValueError) as exc:
+                raise FP8GemmError(f"FP8 GEMM 初始化失败，请检查设备或关闭 fp8_gemm。{exc}") from exc
+            logger.info("K2T 主干 | FP8 GEMM | %d 层 | E4M3 × E4M3 → BF16", count)
+        else:
+            pipe = load_k2t_pipeline(model_id)
+            logger.info("K2T 主干 | BF16 GEMM")
         # 文本在 PAD 之后还有有效后缀，主干还会追加图像 token。
         # 不能丢弃 mask，或用只按有效长度截取前缀的 Flash 实现。
         pipe.transformer.set_attention_backend("native")

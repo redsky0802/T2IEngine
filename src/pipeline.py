@@ -21,6 +21,8 @@ from base import BasePipeline
 from config import (
     DEFAULT_VAE_OPTIONS,
     CompileMode,
+    FP8GemmError,
+    ModelType,
     OffloadStrategy,
     PipelineConfig,
     VaeDecodeOptions,
@@ -79,6 +81,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def __init__(self) -> None:
         super().__init__()
         self._pipe: PipeT | None = None
+        self._fp8_gemm = False
         self._loras: tuple[LoraSpec, ...] = ()
         self._lora_scales: CompiledLoraScales | None = None
 
@@ -128,8 +131,13 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         strategy: OffloadStrategy,
         compile_mode: CompileMode,
         loras: tuple[LoraSpec, ...] = (),
+        *,
+        fp8_gemm: bool = False,
     ) -> None:
         self.close()
+        if fp8_gemm and self.model_type != ModelType.K2T:
+            raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
+        self._fp8_gemm = fp8_gemm
         self.strategy = strategy
         self.compile_mode = compile_mode
         start = time.time()
@@ -202,6 +210,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def dispatch_pipeline(
         self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
     ) -> None:
+        if cfg.fp8_gemm != self._fp8_gemm:
+            raise FP8GemmError("fp8_gemm 已变化，请重新初始化管线")
         if not isinstance(cfg.prompts, dict) or not cfg.prompts:
             raise ValueError("prompts 参数必须为非空字典")
         if cfg.loras != self._loras:
