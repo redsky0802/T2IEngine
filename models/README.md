@@ -29,24 +29,28 @@ python -m models k2t build --stats
 python -m models k2t check
 ```
 
-输入使用官方 Turbo 的完整 Diffusers 目录。只量化主干 block 的线性权重，每个矩阵搭配一个 FP32 标量，取 2 的整数次幂。前向时逐层恢复为 BF16。调制表、归一化参数和 12 层文本特征的融合投影保留 FP32 存储。`--stats` 额外报告三个矩阵的归零率和相对 L2 误差。
+输入使用官方 Turbo 的完整 Diffusers 目录。只量化主干 block 的线性权重，每个矩阵搭配一个 FP32 标量，取 2 的整数次幂。默认逐层还原为 BF16，支持原生 FP8 GEMM 的设备可在引擎配置里开启 `fp8_gemm`。v2 按 Diffusers 的 BF16 路径保存调制表和 12 层文本融合投影，归一化权重与缩放因子仍用 FP32。`--stats` 额外报告三个矩阵的归零率和相对 L2 误差。
 
 打包器重新生成 `model_index.json`。它保留原版的 tokenizer、scheduler、文本编码器、VAE 声明和可选的 `text_encoder_select_layers`，设置 `is_distilled=true` 和 `patch_size=2`。Transformer 固定声明为 `["models.k2t_scaled", "K2TScaledTransformer"]`。
 
-如果已经用早期的 `trans_k2t.py` 生成了 v1 单文件，下面的命令可复用 DiT。其他四个组件仍从官方原版复制。
+### 从 scaled v1 生成 v2
+
+引擎仅直接加载 scaled v2 和原版。保留 v1 目录，用同一套原版的配置和四个配套组件生成新目录。
+`--mixed` 接受 v1 或 v2 的 DiT 文件。升级 v1 时只转换 29 张调制表和 Projector，
+已有的 FP8 编码和 scale 不变。输入已经是 v2 时直接复制 DiT 文件。
+预留一份成品的空间，目标目录必须不存在。
 
 ```bash
-python -m models k2t build --mixed ~/ai/k2t-mixed.safetensors
+old="$HOME/ai/k2t-scaled/transformer/diffusion_pytorch_model.safetensors"
+new="$HOME/ai/k2t-scaled-v2"
+python -B -m models k2t plan --mixed "$old" --out "$new"
+python -B -m models k2t build --mixed "$old" --out "$new"
+DIFFUSERS_DISABLE_REMOTE_CODE=1 python -B -m models k2t check --out "$new"
 ```
 
-旧版成品若使用带哈希的组件名，需要重新打包后才能用新版引擎加载。下面的命令保留旧目录，逐字节复制已量化的 DiT，无需重新量化。请预留另一份成品的磁盘空间。
-
-```bash
-python -m models k2t build \
-    --mixed ~/ai/k2t-scaled/transformer/diffusion_pytorch_model.safetensors \
-    --out ~/ai/k2t-repacked
-DIFFUSERS_DISABLE_REMOTE_CODE=1 python -m models k2t check --out ~/ai/k2t-repacked
-```
+也可去掉 `--mixed "$old"` 从原版重新量化。验证后将配置的 `model_id` 改为
+`"~/ai/k2t-scaled-v2"`。Projector 及其 LoRA 分支改为 BF16 后，同 seed 的图像可能改变。
+复现旧版结果时请保留旧配置、代码和 v1 模型。
 
 ### 在 T2IEngine 中加载
 
@@ -58,7 +62,7 @@ python src/main.py -c k2t.toml --offload asym --compile none
 
 K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。可选 `asym`（默认）、`text`、`module`、`seq` 和 `none`。显存预检只估算权重下限。若 ASYM 放不下 DiT，可手动指定 `--offload seq`。
 
-ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 逐张解码。`--vae-parallel` 暂不改变 K2T 的解码批量。`--vae-tiling` 使用 VAE 自带的分片参数。
+ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批解码。`--no-vae-parallel` 可切换为逐张解码。`--vae-tiling` 使用 VAE 自带的分片参数。
 
 在仓库根目录使用 Python 加载混合精度成品时，可以直接调用以下函数。在 `src/` 中可从 `k2t_weights` 导入同名函数。
 

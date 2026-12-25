@@ -17,8 +17,18 @@ from torch import Tensor, nn
 from . import k2t_scaled
 from .common import read_index, staging, validate_target
 from .k2t_local import COMPONENT, load_scaled_pipeline, original_transformer_config
-from .k2t_scaled import BF16, FORMAT, FP8, PROJECTOR, STEM, K2TScaledTransformer, layout
+from .k2t_scaled import (
+    BF16,
+    FORMAT,
+    FP8,
+    PROJECTOR,
+    STEM,
+    K2TScaledTransformer,
+    layout,
+    read_scaled,
+)
 
+V1 = "k2t-blocks-e4m3fn-pow2-v1"
 PARTS = ("tokenizer", "scheduler", "text_encoder", "vae")
 # 独立加载按模块名查找同名文件，文件名中保留点号。
 CODE_FILE = COMPONENT[0] + ".py"
@@ -134,6 +144,27 @@ def convert(shards: list[Path], types: dict[str, torch.dtype], path: Path, stats
     save_file(out, path, metadata={"format": "pt", "recipe": FORMAT})
 
 
+def import_mixed(
+    model: nn.Module, path: Path, types: dict[str, torch.dtype]
+) -> dict[str, Tensor] | None:
+    """v2 文件原样复制。v1 只转换调制表和文本融合投影，保留已有的 FP8 编码。"""
+    with safe_open(path, framework="pt", device="cpu") as f:
+        recipe = (f.metadata() or {}).get("recipe")
+    if recipe == FORMAT:
+        read_scaled(model, path, types, FORMAT)
+        return None
+    if recipe != V1:
+        raise ValueError(f"不支持的 K2T 量化方案 {recipe}")
+    changed = [k for k in types if k == PROJECTOR or k.endswith(".scale_shift_table")]
+    state = read_scaled(model, path, {**types, **dict.fromkeys(changed, torch.float32)}, V1)
+    for key in changed:
+        state[key] = state[key].to(BF16)
+        if not torch.isfinite(state[key]).all():
+            raise ValueError(f"{key} 非有限值或转换溢出")
+    print(f"升级 scaled v1 → v2，{len(changed)} 个张量转为 BF16，保留 FP8 和 scale")
+    return state
+
+
 def dump(path: Path, config: dict[str, Any]) -> None:
     path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -209,19 +240,20 @@ def pack(root: Path, target: Path, mixed: Path | None, *, write: bool, stats: bo
     types = layout(model)
     sources = files(root)
     shards: list[Path] = []
+    size = sum(
+        t.numel() * types[k].itemsize + (4 if types[k] == FP8 else 0)
+        for k, t in model.state_dict().items()
+    )
+    upgraded = None
     if mixed is None:
         shards = inspect_source(root, model)
-        size = sum(
-            t.numel() * types[k].itemsize + (4 if types[k] == FP8 else 0)
-            for k, t in model.state_dict().items()
-        )
     else:
-        # mmap 验证现有文件的键名、形状、精度和缩放因子，避免复制完成后才发现不匹配。
-        model.requires_grad_(False)._restore_scaled(mixed)
-        size = mixed.stat().st_size
+        upgraded = import_mixed(model, mixed, types)
+        if upgraded is None:
+            size = mixed.stat().st_size
     del model
     total = size + sum((root / f).stat().st_size for f in sources)
-    print(f"DiT {dict(Counter(types.values()))}，{size / 2**20:.2f} MiB")
+    print(f"DiT {FORMAT} {dict(Counter(types.values()))}，{size / 2**20:.2f} MiB")
     print(f"完整目录预计 {total / 2**30:.2f} GiB，输出 {target}", flush=True)
     if not write:
         return
@@ -234,6 +266,9 @@ def pack(root: Path, target: Path, mixed: Path | None, *, write: bool, stats: bo
         (folder / CODE_FILE).write_bytes(CODE)
         if mixed is None:
             convert(shards, types, folder / STEM, stats)
+        elif upgraded is not None:
+            save_file(upgraded, folder / STEM, metadata={"format": "pt", "recipe": FORMAT})
+            del upgraded
         else:
             print(f"直接复制 {mixed}，不重复量化", flush=True)
             shutil.copyfile(mixed, folder / STEM)

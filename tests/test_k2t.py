@@ -67,14 +67,17 @@ class K2TTests(unittest.TestCase):
         with patch("pipeline.check_vram"), patch.object(K2TScaledTransformer, "compile"):
             engine.init_pipeline(str(out), OffloadStrategy.ASYM, CompileMode.DEFAULT)
 
-        # 模拟 FX 元数据持有各层的动态类，无需在单元测试中启动编译器。
+        # 模拟 FX 元数据持有各层的类。调制表应为普通参数，类不能持有模块。
         dit = engine.pipe.transformer
         blocks = [*dit.transformer_blocks, dit.final_layer]
+        for block in blocks:
+            self.assertIsInstance(block.scale_shift_table, torch.nn.Parameter)
+            self.assertEqual(block.scale_shift_table.dtype, torch.bfloat16)
         classes = [type(block) for block in blocks]
         refs = [weakref.ref(block) for block in blocks]
         weights = [weakref.ref(p) for block in blocks for p in block.parameters()]
         self.assertTrue(any(p.dtype == FP8 for p in dit.parameters()))
-        del dit, blocks
+        del dit, blocks, block
 
         engine.close()
         engine.close()

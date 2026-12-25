@@ -86,7 +86,13 @@ class ModelTests(unittest.TestCase):
         folder = self.out / "transformer"
         dit = K2TScaledTransformer.from_pretrained(folder)
         self.assertEqual(sum(t.dtype == FP8 for t in dit.parameters()), 8)
-        self.assertEqual(dit.get_parameter(PROJECTOR).dtype, torch.float32)
+        self.assertEqual(dit.get_parameter(PROJECTOR).dtype, torch.bfloat16)
+        self.assertEqual(
+            dit.get_parameter("transformer_blocks.0.norm1.weight").dtype, torch.float32
+        )
+        self.assertEqual(
+            dit.get_parameter("transformer_blocks.0.attn.norm_q.weight").dtype, torch.float32
+        )
         self.assertEqual(sum(k.endswith(".weight_scale") for k, _ in dit.named_buffers()), 8)
         with self.assertRaises(ValueError):
             dit.bfloat16()
@@ -103,6 +109,50 @@ class ModelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pack_k2t.check(self.out)
             loader.assert_not_called()
+
+    def test_k2t_upgrade_v1(self) -> None:
+        dit = tiny_k2t(self.root)
+        types = layout(dit)
+        old = self.root.parent / "v1.safetensors"
+        reference = self.root.parent / "v2.safetensors"
+        pack_k2t.convert(pack_k2t.inspect_source(self.root, dit), types, reference, False)
+        state = load_file(reference)
+        changed = [
+            PROJECTOR,
+            "transformer_blocks.0.scale_shift_table",
+            "final_layer.scale_shift_table",
+        ]
+        for key in changed:
+            state[key] = torch.randn_like(state[key], dtype=torch.float32)
+        save_file(state, old, metadata={"recipe": pack_k2t.V1})
+        original = old.read_bytes()
+        pack_k2t.pack(self.root, self.out, old, write=False, stats=False)
+        self.assertFalse(self.out.exists())
+        pack_k2t.pack(self.root, self.out, old, write=True, stats=False)
+        self.assertEqual(old.read_bytes(), original)
+        folder = self.out / "transformer"
+        upgraded = load_file(folder / STEM)
+        self.assertEqual(upgraded.keys(), state.keys())
+        for key, t in state.items():
+            expected = t.bfloat16() if key in changed else t
+            self.assertEqual(upgraded[key].dtype, expected.dtype, key)
+            self.assertTrue(
+                torch.equal(
+                    upgraded[key].reshape(-1).view(torch.uint8),
+                    expected.reshape(-1).view(torch.uint8),
+                ),
+                key,
+            )
+        config = json.loads((folder / "config.json").read_text())
+        self.assertEqual(config["_k2t_recipe"], FORMAT)
+        config["_k2t_recipe"] = pack_k2t.V1
+        (folder / "config.json").write_text(json.dumps(config))
+        with self.assertRaisesRegex(ValueError, "v2"):
+            load_scaled_pipeline(self.out)
+        state[PROJECTOR] = state[PROJECTOR].bfloat16()
+        save_file(state, old, metadata={"recipe": pack_k2t.V1})
+        with self.assertRaisesRegex(ValueError, PROJECTOR):
+            pack_k2t.pack(self.root, self.out.with_name("bad"), old, write=True, stats=False)
 
     def test_k2t_model_index(self) -> None:
         tiny_k2t(self.root)

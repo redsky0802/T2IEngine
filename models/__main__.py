@@ -28,7 +28,7 @@ def main() -> None:
         cmd.add_argument("--out", type=Path, default=ai / target, help="成品目录，默认 %(default)s")
         if name == "k2t":
             group = cmd.add_mutually_exclusive_group()
-            group.add_argument("--mixed", type=Path, help="复用已有的 v1 混合精度 DiT 文件")
+            group.add_argument("--mixed", type=Path, help="升级 v1 或复用 v2 混合精度 DiT 文件")
             group.add_argument("--stats", action="store_true", help="量化时统计三个矩阵的误差")
 
     args = parser.parse_args()

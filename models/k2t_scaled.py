@@ -14,20 +14,19 @@ from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DMo
 from safetensors import safe_open
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.nn.utils import parametrize
 
 # Diffusers 0.43 从索引指定的模块取 ModelMixin，校验直接传入的 transformer。
 __all__ = ["K2TScaledTransformer", "ModelMixin"]
 
 FP8, BF16, F32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32
-FORMAT = "k2t-blocks-e4m3fn-pow2-v1"
+FORMAT = "k2t-blocks-e4m3fn-pow2-v2"
 PROJECTOR = "text_fusion.projector.weight"
 STEM = "diffusion_pytorch_model.safetensors"
 
 
 def layout(model: nn.Module) -> dict[str, torch.dtype]:
-    # 量化范围由模块类型和路径同时限定。调制表虽是二维张量，仍保留 F32。
-    types = dict.fromkeys(model.state_dict(), F32)
+    # 与 Diffusers 的 BF16 加载路径一致，归一化权重保留 F32。
+    types = {k: BF16 if k.endswith(".scale_shift_table") else F32 for k in model.state_dict()}
     for name, layer in model.named_modules():
         if isinstance(layer, nn.Linear):
             key = name + ".weight"
@@ -35,7 +34,7 @@ def layout(model: nn.Module) -> dict[str, torch.dtype]:
                 if layer.bias is not None:
                     raise ValueError(f"主干出现带偏置的线性层 {name}")
                 types[key] = FP8
-            elif key != PROJECTOR:
+            else:
                 types[key] = BF16
             if layer.bias is not None:
                 types[name + ".bias"] = BF16
@@ -60,14 +59,36 @@ class ScaledLinear(nn.Linear):
         return F.linear(input, w)
 
 
-class Projector(nn.Linear):
-    def forward(self, input: Tensor) -> Tensor:
-        return F.linear(input.float(), self.weight).to(input.dtype)
-
-
-class Modulation(nn.Module):
-    def forward(self, table: Tensor) -> Tensor:
-        return table.to(BF16)
+def read_scaled(
+    model: nn.Module, path: Path, types: dict[str, torch.dtype], recipe: str
+) -> dict[str, Tensor]:
+    """按输入格式校验磁盘上的原始张量，供加载和离线迁移共用。"""
+    expected = model.state_dict()
+    state: dict[str, Tensor] = {}
+    with safe_open(path, framework="pt", device="cpu") as f:
+        if (f.metadata() or {}).get("recipe") != recipe:
+            raise ValueError("safetensors 量化方案错误")
+        keys = set(types) | {k + "_scale" for k, d in types.items() if d == FP8}
+        if set(f.keys()) != keys:
+            raise ValueError(f"参数或 scale 不匹配 {sorted(set(f.keys()) ^ keys)[:5]}")
+        for key, dtype in types.items():
+            t = f.get_tensor(key)
+            if t.dtype != dtype or t.shape != expected[key].shape:
+                raise ValueError(
+                    f"{key} 应为 {dtype} {expected[key].shape}，实际 {t.dtype} {t.shape}"
+                )
+            state[key] = t
+            if dtype == FP8:
+                s = f.get_tensor(key + "_scale")
+                if (
+                    s.ndim != 0
+                    or s.dtype != F32
+                    or not 2.0**-126 <= float(s) <= 2.0**119
+                    or math.frexp(float(s))[0] != 0.5
+                ):
+                    raise ValueError(f"{key} 的 scale 非法")
+                state[key + "_scale"] = s
+    return state
 
 
 class K2TScaledTransformer(Krea2Transformer2DModel):
@@ -98,7 +119,7 @@ class K2TScaledTransformer(Krea2Transformer2DModel):
             path /= kwargs["subfolder"]
         config = json.loads((path / "config.json").read_text(encoding="utf-8"))
         if config.get("_k2t_recipe") != FORMAT or config.get("_class_name") != cls.__name__:
-            raise ValueError("K2T 组件配置不匹配")
+            raise ValueError("需要 K2T scaled v2，请用 python -m models k2t build 重新打包")
         with torch.device("meta"):
             model = cast(Self, cls.from_config(config))
         model.requires_grad_(False)
@@ -107,43 +128,18 @@ class K2TScaledTransformer(Krea2Transformer2DModel):
 
     def _restore_scaled(self, path: Path) -> None:
         types = layout(self)
-        state: dict[str, Tensor] = {}
-        scales: dict[str, Tensor] = {}
-        with safe_open(path, framework="pt", device="cpu") as f:
-            if (f.metadata() or {}).get("recipe") != FORMAT:
-                raise ValueError("safetensors 量化方案错误")
-            expected = set(types) | {k + "_scale" for k, d in types.items() if d == FP8}
-            if set(f.keys()) != expected:
-                raise ValueError(f"参数或 scale 不匹配 {sorted(set(f.keys()) ^ expected)[:5]}")
-            for key, dtype in types.items():
-                t = f.get_tensor(key)
-                if t.dtype != dtype:
-                    raise ValueError(f"{key} 应为 {dtype}，实际 {t.dtype}")
-                state[key] = t
-                if dtype == FP8:
-                    s = f.get_tensor(key + "_scale")
-                    if (
-                        s.ndim != 0
-                        or s.dtype != F32
-                        or not 2.0**-126 <= float(s) <= 2.0**119
-                        or math.frexp(float(s))[0] != 0.5
-                    ):
-                        raise ValueError(f"{key} 的 scale 非法")
-                    scales[key.removesuffix(".weight")] = s
+        state = read_scaled(self, path, types, FORMAT)
+        scales = {
+            key.removesuffix(".weight"): state.pop(key + "_scale")
+            for key, dtype in types.items()
+            if dtype == FP8
+        }
         self.load_state_dict(state, strict=True, assign=True)
         for name, scale in scales.items():
             layer = self.get_submodule(name)
             if not isinstance(layer, nn.Linear):
                 raise TypeError(name)
             self.set_submodule(name, ScaledLinear(layer, scale))
-        proj = self.text_fusion.projector
-        replacement = Projector(proj.in_features, 1, bias=False, device="meta")
-        replacement.weight = proj.weight
-        self.text_fusion.projector = replacement
-        for block in [*self.transformer_blocks, self.final_layer]:
-            parametrize.register_parametrization(
-                block, "scale_shift_table", Modulation(), unsafe=True
-            )
         if any(t.device.type != "cpu" for t in (*self.parameters(), *self.buffers())):
             raise RuntimeError("CPU 加载不完整")
 
@@ -151,5 +147,5 @@ class K2TScaledTransformer(Krea2Transformer2DModel):
         raise ValueError("禁止将混合精度 DiT 整体转换为 BF16")
 
     def save_pretrained(self, *args: Any, **kwargs: Any) -> None:
-        # 默认序列化会改变调制表键名，也不会自动打包此模块。
+        # 默认序列化不会自动打包此模块和量化方案。
         raise NotImplementedError("请复制完整目录或用 pack_k2t.py 重新打包")

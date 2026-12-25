@@ -7,9 +7,8 @@ import math
 from typing import TYPE_CHECKING, cast
 
 import torch
-from torch.nn.utils import parametrize
 
-from config import CompileMode, FP8GemmError, ModelType, PipelineConfig
+from config import FP8GemmError, ModelType, PipelineConfig
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline
 from utils import vae_batch_size_for_budget
@@ -54,26 +53,6 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         pipe.vae.tile_sample_min_height = pipe.vae.tile_sample_min_width = 512
         pipe.vae.tile_sample_stride_height = pipe.vae.tile_sample_stride_width = 384
         return pipe
-
-    def _release_pipeline(self, pipe: Krea2Pipeline) -> None:
-        super()._release_pipeline(pipe)
-        if self.compile_mode == CompileMode.NONE:
-            return
-
-        # 加载器已从仓库导入该组件。只清理自制模型的调制表。
-        from models.k2t_scaled import K2TScaledTransformer
-
-        dit = pipe.transformer
-        if not isinstance(dit, K2TScaledTransformer):
-            return
-
-        # FX 图可保留参数化生成的动态类，其属性闭包又持有整个 block。
-        # 仅在销毁时移除属性，保留原始 FP32 参数，不清空全局编译缓存。
-        for block in (*dit.transformer_blocks, dit.final_layer):
-            if parametrize.is_parametrized(block, "scale_shift_table"):
-                parametrize.remove_parametrizations(
-                    block, "scale_shift_table", leave_parametrized=False
-                )
 
     def _encode_prompt(self, text: str) -> Prompt:
         embeds, mask = self.pipe.encode_prompt(prompt=text)

@@ -240,8 +240,7 @@ class LoraModelTests(unittest.TestCase):
                 branch = {k: p.dtype for k, p in dit.named_parameters() if ".lora_" in k}
                 self.assertEqual(len(branch), 14)
                 for key, dtype in branch.items():
-                    fp32 = folder == out and key.startswith("text_fusion.projector.")
-                    self.assertEqual(dtype, torch.float32 if fp32 else BF16, key)
+                    self.assertEqual(dtype, BF16, key)
                 both = dit(*args, return_dict=False)[0]
                 self.assertTrue(torch.isfinite(both).all())
                 set_lora_weights(pipe, (a, replace(b, weight=0.0)))
