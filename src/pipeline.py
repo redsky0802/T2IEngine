@@ -86,10 +86,13 @@ def _profile_sample() -> Iterator[None]:
 class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     """只调度组件和任务。文本特征、采样参数及潜变量布局由具体模型解释。"""
 
+    _precompute_modules: tuple[str, ...] = ()
+
     def __init__(self) -> None:
         super().__init__()
         self._pipe: PipeT | None = None
         self._fp8_gemm = False
+        self._checked_precompute_text: bool | None = None
         self._loras: tuple[LoraSpec, ...] = ()
         self._lora_scales: CompiledLoraScales | None = None
 
@@ -141,6 +144,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         loras: tuple[LoraSpec, ...] = (),
         *,
         fp8_gemm: bool = False,
+        precompute_text: bool = False,
     ) -> None:
         self.close()
         if fp8_gemm and self.model_type != ModelType.K2T:
@@ -161,6 +165,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         try:
             # 在 CPU 上完成注入，让预检、Accelerate 和编译器都能看到完整的 DiT。
             self._loras = load_loras(self.pipe, loras)
+            self._check_vram(precompute_text)
             self._configure_pipeline()
         except BaseException:
             self.close()
@@ -175,9 +180,21 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             return {"mode": "reduce-overhead", "fullgraph": False}
         return None
 
+    def _check_vram(self, precompute_text: bool) -> None:
+        pipe = self.pipe
+        # 若切换失败，下一次派发（包括切回原设置）也要重新读取当前空闲量。
+        self._checked_precompute_text = None
+        check_vram(
+            pipe.text_encoder,
+            pipe.transformer,
+            pipe.vae,
+            self.strategy,
+            precompute_modules=self._precompute_modules if precompute_text else (),
+        )
+        self._checked_precompute_text = precompute_text
+
     def _configure_pipeline(self) -> None:
         pipe = self.pipe
-        check_vram(pipe.text_encoder, pipe.transformer, pipe.vae, self.strategy)
         if self._loras and self.compile_mode != CompileMode.NONE:
             # PEFT 的 scaling 是普通字典，不随 .to() 或卸载钩子迁移。标量留在推理设备上。
             self._lora_scales = CompiledLoraScales(pipe.transformer, self._loras, device="cuda")
@@ -211,6 +228,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
 
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None
+        self._checked_precompute_text = None
         self._loras = ()
         self._lora_scales = None
         if pipe is None:
@@ -228,6 +246,13 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             raise FP8GemmError("fp8_gemm 已变化，请重新初始化管线")
         if not isinstance(cfg.prompts, dict) or not cfg.prompts:
             raise ValueError("prompts 参数必须为非空字典")
+        # 只有手动卸载会改变权重驻留。此时上一轮的组件均已迁回 CPU。
+        if (
+            self.strategy in (OffloadStrategy.ASYM, OffloadStrategy.TEXT)
+            and cfg.precompute_text != self._checked_precompute_text
+        ):
+            logger.info("重新检查显存 | 文本预计算 %s", "开启" if cfg.precompute_text else "关闭")
+            self._check_vram(cfg.precompute_text)
         if cfg.loras != self._loras:
             checked = verify_loras(cfg.loras)
             if lora_key(checked) != lora_key(self._loras):

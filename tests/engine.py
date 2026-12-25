@@ -26,7 +26,7 @@ try:
         set_lora_weights,
         verify_loras,
     )
-    from main import PipelineSession
+    from main import PipelineSession, main
     from pipeline import LatentItem
     from utils import lock_glibc_allocator, vram_reserve_bytes
     from zit import ZitPipeline
@@ -51,6 +51,7 @@ __all__ = [
     "load_config",
     "load_loras",
     "lock_glibc_allocator",
+    "main",
     "pipeline",
     "set_lora_weights",
     "verify_loras",

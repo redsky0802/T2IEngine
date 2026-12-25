@@ -52,6 +52,8 @@ class _ProjectedText(torch.nn.Module):
 class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelType.K2T):
     """原版和 scaled 共用 Krea2Pipeline 的文本模板与采样器。"""
 
+    _precompute_modules = ("text_fusion", "txt_in")
+
     def __init__(self) -> None:
         super().__init__()
         self._compiled_text: TextProjector | None = None

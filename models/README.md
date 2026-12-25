@@ -82,9 +82,15 @@ ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批
 可能触发一次主干重编译。
 
 - ASYM、TEXT 在编码器卸载后单独迁入文本融合权重，采样前迁回 CPU。
-  显存预检仍按完整 DiT 权重估算，实际采样阶段的驻留量可查看 `DEBUG_LOG=1`。
+  预检按 LoRA 加载后的实际权重和缓冲区估算，取各阶段同时驻留量的最大值。
+  ASYM 分开计算编码器、文本预计算、采样主干和 VAE。TEXT 在采样时同时计入主干和 VAE。
+  关闭预计算时，采样阶段按完整 DiT 计算。安全余量只影响提示，实际峰值可查看 `DEBUG_LOG=1`。
 - NONE 保持所有权重驻留，只省去重复计算。
 - MODULE、SEQ 仍由 Accelerate 处理完整的 DiT，自动使用逐步融合并归档为 `false`。
+
+交互模式下切换 `precompute_text` 可复用同一条管线。ASYM、TEXT 在开关变化时重新读取
+空闲显存。若权重放不下，本次任务在写入配置归档前停止，返回命令提示符。可切回原配置，
+也可释放显存后重试。直接使用 Python 接口时，初始化请传入 `precompute_text=cfg.precompute_text`。
 
 对照时使用同一套 v2 权重、分辨率、seed、步数、LoRA 和 GEMM 设置。
 先用 `--compile none` 比较输出，再用 `--compile default` 分别预热，两次都记录

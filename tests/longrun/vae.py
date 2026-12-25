@@ -47,6 +47,16 @@ CASES = {
 class MeasuredK2T(K2TPipeline):
     """沿用真实的采样、预算和重试路径，单独统计 VAE 已就位后的解码区间。"""
 
+    def load(self, cfg: PipelineConfig, mode: CompileMode) -> None:
+        self.init_pipeline(
+            cfg.model_id,
+            OffloadStrategy.ASYM,
+            mode,
+            cfg.loras,
+            fp8_gemm=cfg.fp8_gemm,
+            precompute_text=cfg.precompute_text,
+        )
+
     def _decode_batch(self, batch: list[LatentItem], cfg: PipelineConfig) -> list[Image.Image]:
         self.attempts.append(len(batch))
         images = super()._decode_batch(batch, cfg)
@@ -116,9 +126,7 @@ def run_case(
                 raise
         # 离开 except 后再清理，避免回溯持有旧权重。保留中断现场。
         engine.close()
-        engine.init_pipeline(
-            cfg.model_id, OffloadStrategy.ASYM, mode, cfg.loras, fp8_gemm=cfg.fp8_gemm
-        )
+        engine.load(cfg, mode)
         cfg = replace(cfg, outdir=root / (label + "-retry"))
     elapsed = time.monotonic() - start
     common.verify(cfg)
@@ -165,9 +173,7 @@ def main() -> int:
     engine = MeasuredK2T()
     results = []
     try:
-        engine.init_pipeline(
-            cfg.model_id, OffloadStrategy.ASYM, args.compile, cfg.loras, fp8_gemm=cfg.fp8_gemm
-        )
+        engine.load(cfg, args.compile)
         for i in range(1, args.rounds + 1):
             for name in args.cases:
                 results.append(

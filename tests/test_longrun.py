@@ -3,7 +3,7 @@
 import io
 import json
 import sys
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -126,11 +126,22 @@ test = "a {red,blue} tram"
 
     def test_interrupted_case(self) -> None:
         pipe = self.vae_pipe()
+        (self.root / "k2t.toml").write_text(
+            '[model]\nmodel_type = "k2t"\nprecompute_text = true\n', encoding="utf-8"
+        )
         # 首次预热后中断采样。再次运行必须重新加载，且保留第一次归档。
         pipe.side_effect = [pipe.return_value, KeyboardInterrupt] + [pipe.return_value] * 5
         args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
-        with patch.object(sys, "argv", args):
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(K2TPipeline, "_prepare_sampling", return_value=nullcontext()),
+            patch("pipeline.check_vram") as check,
+        ):
             self.assertEqual(vae.main(), 0)
+        self.assertEqual(
+            [c.kwargs["precompute_modules"] for c in check.call_args_list],
+            [("text_fusion", "txt_in")] * 2,
+        )
         self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
         self.assertEqual(self.events("interrupted")[0]["case"], "001-V1")
         self.assertEqual(self.events("decode")[0]["case"], "001-V1-retry")

@@ -38,7 +38,7 @@ class K2TTextTests(unittest.TestCase):
         self.scaled = self.root / "scaled"
         tiny_k2t(self.base, kv_heads=2)
         pack_k2t.pack(self.base, self.scaled, None, write=True, stats=False)
-        self.enterContext(patch("pipeline.check_vram", new=lambda *args: None))
+        self.enterContext(patch("pipeline.check_vram", new=lambda *args, **kwargs: None))
         self.enterContext(patch("pipeline.vacuum_memory"))
         self.enterContext(patch("pipeline._resident", new=lambda *args, **kwargs: nullcontext()))
         self.enterContext(patch("k2t._resident", new=lambda *args, **kwargs: nullcontext()))

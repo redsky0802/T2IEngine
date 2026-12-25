@@ -23,6 +23,7 @@ from config import (
 from logger import setup_pipeline_logger
 from lora import LoraError, lora_key, verify_loras
 from utils import lock_glibc_allocator
+from vram import VramPreflightError
 
 # 获得当前模块独立的 Logger 实例
 logger: logging.Logger = logging.getLogger(__name__)
@@ -97,14 +98,19 @@ class PipelineSession:
             self._pipe = BasePipeline.create(cfg.model_type)
             try:
                 self._pipe.init_pipeline(
-                    cfg.model_id, strategy, compile_mode, loras, fp8_gemm=cfg.fp8_gemm
+                    cfg.model_id,
+                    strategy,
+                    compile_mode,
+                    loras,
+                    fp8_gemm=cfg.fp8_gemm,
+                    precompute_text=cfg.precompute_text,
                 )
             except BaseException:
                 self.close()
                 raise
             self._key = key
         else:
-            logger.info("管线配置未变更，直接复用当前管线实例")
+            logger.info("复用当前管线实例")
         try:
             self._pipe.dispatch_pipeline(cfg, vae_options)
         except LoraError:
@@ -176,7 +182,7 @@ def main() -> None:
                 print()
                 logger.info("收到 EOF 信号，系统安全退出")
                 return
-            except (LoraError, FP8GemmError) as exc:
+            except (LoraError, FP8GemmError, VramPreflightError) as exc:
                 logger.error("%s", exc)
                 continue
             except KeyboardInterrupt:

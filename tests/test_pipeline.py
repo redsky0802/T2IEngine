@@ -1,6 +1,7 @@
 """无需显卡或下载权重，验证调度顺序、采样参数和管线生命周期。"""
 
 import tomllib
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -17,7 +18,9 @@ from tests.engine import (
     PipelineSession,
     VaeDecodeOptions,
     ZitPipeline,
+    main,
     pipeline,
+    vram,
 )
 from tests.pipeline_case import PipelineCase
 
@@ -305,6 +308,90 @@ class PipelineTests(PipelineCase):
         cfg.precompute_text = True
         self.assertTrue(PipelineConfig.from_toml_dict(cfg.to_toml_dict()).precompute_text)
         self.assertNotIn("precompute_text", PipelineConfig().to_toml_dict()["model"])
+
+    def test_precompute_switch_rechecks_before_dispatch(self) -> None:
+        # 同一管线中，开启后只需 16 字节主干，关闭后还需 8 + 4 字节文本权重。
+        on = replace(self.cfg, model_type=ModelType.K2T, precompute_text=True)
+        off = replace(on, precompute_text=False)
+        dit = torch.nn.Linear(2, 2, bias=False)
+        dit.add_module("text_fusion", torch.nn.Linear(2, 1, bias=False))
+        dit.add_module("txt_in", torch.nn.Linear(1, 1, bias=False))
+        pipe = MagicMock(transformer=dit, text_encoder=torch.nn.Identity(), vae=torch.nn.Identity())
+        pipe.vae.disable_tiling = MagicMock()
+        pipe.vae.dtype = torch.bfloat16
+        session = PipelineSession()
+        self.addCleanup(session.close)
+        for strategy in (OffloadStrategy.ASYM, OffloadStrategy.TEXT):
+            args = strategy, CompileMode.DEFAULT, VaeDecodeOptions()
+            with (
+                self.subTest(strategy=strategy),
+                patch.object(K2TPipeline, "_load_pipeline", return_value=pipe) as load,
+                patch.object(dit, "compile") as compile_dit,
+                patch.object(K2TPipeline, "_run") as run,
+                patch.object(pipeline, "check_vram", new=vram.check_vram),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "mem_get_info", return_value=(16, 64)) as mem,
+            ):
+                session.run(on, *args)
+                session.run(on, *args)
+                self.assertEqual(mem.call_count, 1)
+                archive = on.outdir / f"{on.prefix}.toml"
+                saved = archive.read_bytes()
+                with self.assertRaises(vram.VramPreflightError):
+                    session.run(off, *args)
+                self.assertEqual(archive.read_bytes(), saved)
+                self.assertEqual(run.call_count, 2)
+                session.run(on, *args)
+                mem.return_value = (28, 64)
+                session.run(off, *args)
+                session.run(off, *args)
+                mem.return_value = (16, 64)
+                session.run(on, *args)
+                self.assertEqual(mem.call_count, 5)
+                self.assertEqual(run.call_count, 6)
+                load.assert_called_once()
+                compile_dit.assert_called_once()
+                session.close()
+
+    def test_precompute_switch_resident_and_managed(self) -> None:
+        cfg = replace(self.cfg, model_type=ModelType.K2T, precompute_text=True)
+        for strategy in (OffloadStrategy.NONE, OffloadStrategy.SEQ, OffloadStrategy.MODULE):
+            with (
+                self.subTest(strategy=strategy),
+                patch.object(K2TPipeline, "_load_pipeline", return_value=MagicMock()),
+                patch.object(K2TPipeline, "_run") as run,
+                patch.object(pipeline, "check_vram") as check,
+            ):
+                session = PipelineSession()
+                args = strategy, CompileMode.NONE, VaeDecodeOptions()
+                session.run(cfg, *args)
+                session.run(replace(cfg, precompute_text=False), *args)
+                session.close()
+                check.assert_called_once()
+                self.assertEqual(
+                    run.call_args_list[0].args[0].precompute_text, strategy == OffloadStrategy.NONE
+                )
+                self.assertTrue(cfg.precompute_text)
+
+    def test_interactive_preflight_failure(self) -> None:
+        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions(), "a.toml", self.cfg)
+        error = vram.VramPreflightError("显存不足")
+        with (
+            patch("main.setup_pipeline_logger"),
+            patch("main.lock_glibc_allocator"),
+            patch("builtins.print"),
+            patch("builtins.input", side_effect=["r", "b.toml", "q"]),
+            patch("main.load_config", return_value=(self.cfg, True)),
+            patch("main.init_config", return_value=(True, True, *args)) as init,
+            patch.object(PipelineSession, "run", side_effect=[error, None, error]) as run,
+            self.assertLogs("main", "ERROR"),
+        ):
+            main()
+            self.assertEqual(run.call_count, 2)
+            init.return_value = (True, False, *args)
+            with self.assertRaises(SystemExit) as batch:
+                main()
+            self.assertEqual(batch.exception.code, 1)
 
     def test_fp8_gemm_config_and_session(self) -> None:
         for model in ({"fp8_gemm": True}, {"model_type": "k2t", "fp8_gemm": "false"}):

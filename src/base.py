@@ -48,8 +48,9 @@ class BasePipeline(ABC):
         loras: tuple[LoraSpec, ...] = (),
         *,
         fp8_gemm: bool = False,
+        precompute_text: bool = False,
     ) -> None:
-        """根据卸载策略加载模型权重并初始化内部管线实例"""
+        """按首次任务预检并初始化管线，后续派发可以切换文本预计算。"""
         raise NotImplementedError
 
     @abstractmethod
