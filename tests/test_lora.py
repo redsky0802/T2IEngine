@@ -1,7 +1,6 @@
 """不依赖 GPU 或模型文件，验证 LoRA 的配置、归档、会话和失败回收。"""
 
 import hashlib
-import sys
 import tomllib
 import unittest
 from dataclasses import replace
@@ -12,20 +11,19 @@ from unittest.mock import MagicMock, patch
 import torch
 from safetensors.torch import save_file
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-try:
-    from config import (
-        CompileMode,
-        OffloadStrategy,
-        PipelineConfig,
-        VaeDecodeOptions,
-        load_config,
-    )
-    from lora import LoraError, LoraSpec, load_loras, verify_loras
-    from main import PipelineSession
-    from zit import ZitPipeline
-finally:
-    sys.path.pop(0)
+from tests.engine import (
+    CompileMode,
+    LoraError,
+    LoraSpec,
+    OffloadStrategy,
+    PipelineConfig,
+    PipelineSession,
+    VaeDecodeOptions,
+    ZitPipeline,
+    load_config,
+    load_loras,
+    verify_loras,
+)
 
 
 class LoraTests(unittest.TestCase):

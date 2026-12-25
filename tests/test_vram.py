@@ -1,19 +1,12 @@
 """使用 CPU 小模型和模拟空闲显存验证五种卸载策略的准入边界。"""
 
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-try:
-    import vram
-    from config import OffloadStrategy
-finally:
-    sys.path.pop(0)
+from tests.engine import OffloadStrategy, vram
 
 
 class VramTests(unittest.TestCase):

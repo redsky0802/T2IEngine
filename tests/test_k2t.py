@@ -2,7 +2,6 @@
 
 import gc
 import json
-import sys
 import unittest
 import weakref
 from pathlib import Path
@@ -17,14 +16,13 @@ from PIL import Image
 
 from models import pack_k2t
 from models.k2t_scaled import FP8, K2TScaledTransformer
-from tests.test_models import tiny_k2t
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-try:
-    from config import CompileMode, OffloadStrategy, PipelineConfig
-    from k2t import K2TPipeline
-finally:
-    sys.path.pop(0)
+from tests.engine import (
+    CompileMode,
+    K2TPipeline,
+    OffloadStrategy,
+    PipelineConfig,
+)
+from tests.tiny_models import tiny_k2t
 
 
 class K2TTests(unittest.TestCase):

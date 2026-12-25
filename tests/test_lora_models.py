@@ -1,6 +1,5 @@
 """在 CPU 上使用真实的 Diffusers 和 PEFT 验证独立 LoRA 分支。"""
 
-import sys
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -17,19 +16,14 @@ from models import pack_k2t
 from models.k2t_fp8 import enable_fp8_gemm
 from models.k2t_local import load_k2t_pipeline
 from models.k2t_scaled import BF16, FP8, ScaledLinear
-from tests.test_models import tiny_k2t
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-try:
-    from lora import (
-        CompiledLoraScales,
-        LoraError,
-        LoraSpec,
-        load_loras,
-        set_lora_weights,
-    )
-finally:
-    sys.path.pop(0)
+from tests.engine import (
+    CompiledLoraScales,
+    LoraError,
+    LoraSpec,
+    load_loras,
+    set_lora_weights,
+)
+from tests.tiny_models import tiny_k2t
 
 
 def _pair(

@@ -1,6 +1,5 @@
 """无需 GPU 的 FP8 GEMM 回归测试。"""
 
-import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,14 +11,13 @@ from torch.nn import functional as F
 from models import pack_k2t
 from models.k2t_fp8 import FP8Linear, check_fp8_gemm
 from models.k2t_scaled import BF16, FP8
-from tests.test_models import tiny_k2t
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-try:
-    from config import CompileMode, FP8GemmError, OffloadStrategy
-    from k2t import K2TPipeline
-finally:
-    sys.path.pop(0)
+from tests.engine import (
+    CompileMode,
+    FP8GemmError,
+    K2TPipeline,
+    OffloadStrategy,
+)
+from tests.tiny_models import tiny_k2t
 
 
 class FP8Tests(unittest.TestCase):
