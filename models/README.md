@@ -61,9 +61,24 @@ Projector 及其 LoRA 分支改为 BF16 后，同 seed 的图像可能改变。
 python src/main.py -c k2t.toml --offload asym --compile none
 ```
 
-K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。可选 `asym`（默认）、`text`、`module`、`seq` 和 `none`。显存预检只估算权重下限。若 ASYM 放不下 DiT，可手动指定 `--offload seq`。
+K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。可选 `asym`（默认）、`text`、`module`、`seq` 和 `none`。若 ASYM 放不下 DiT，可手动指定 `--offload seq`。
 
 ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批解码。`--no-vae-parallel` 可切换为逐张解码。`--vae-tiling` 使用 VAE 自带的分片参数。
+
+### 显存预检
+
+ZIT 和 K2T 都显示权重下限和包含单张 VAE 解码的估算值。后者取权重下限与
+「解码时驻留的权重 + 单张解码增量」的较大值，不含编码和采样阶段的激活。
+TEXT 解码时主干仍在显卡上，ASYM 已卸载主干。NONE 计入全部权重，MODULE
+按 VAE 权重估算，SEQ 按 VAE 最大单层估算。
+
+单张增量按解码尺寸、VAE 精度和分片设置计算。K2T 先向上对齐尺寸，分片时另计
+拼图开销。宽高均未超过分片阈值时仍按整图计算。交互模式下通过 `i` 调整分辨率、
+通过 `e` 切换分片或载入不同尺寸的配置，下次运行会刷新预检，沿用已加载的管线。
+
+只有权重下限超过可用显存才会阻止运行。单张解码估算超出预算或安全余量偏低时
+仅提示，不会自动切换策略或分片。实际工作空间随卷积算法变化。ASYM 仍在 VAE
+就位后根据当时的空闲显存选择批量，预检不按图片数量放大。
 
 ### 预计算文本融合
 

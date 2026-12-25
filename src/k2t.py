@@ -14,7 +14,7 @@ import torch
 from config import FP8GemmError, ModelType, OffloadStrategy, PipelineConfig
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline, _resident
-from utils import vae_batch_size_for_budget
+from vram import VaeEstimate
 
 if TYPE_CHECKING:
     from diffusers.pipelines.krea2.pipeline_krea2 import Krea2Pipeline
@@ -177,23 +177,21 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         width = math.ceil(cfg.width / multiple) * multiple
         return height, width
 
-    def _vae_batch_size(
-        self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
-    ) -> int:
+    def _vae_estimate(self, cfg: PipelineConfig, sample: torch.Tensor | None = None) -> VaeEstimate:
         vae = self.pipe.vae
         height, width = self._decode_size(cfg)
-        tile_h = min(height, vae.tile_sample_min_height) if tiling else height
-        tile_w = min(width, vae.tile_sample_min_width) if tiling else width
-        tiled = (tile_h, tile_w) != (height, width)
+        tile_h = min(height, vae.tile_sample_min_height)
+        tile_w = min(width, vae.tile_sample_min_width)
         # ComfyUI 的 2200 接近单帧 allocated 增量。gfx1201 / ROCm 10.2 整图
         # 768×1024 每张 reserved 增量约 3921–4118 MiB，1024² 单张约 5244 MiB。
         # 按实测上沿取 2750，BF16 分别预算 4125 和 5500 MiB。分片单独估算。
-        coefficient = 2750 if torch.version.hip is not None and not tiled else 2200
-        elements = coefficient * tile_h * tile_w
-        if tiled:
+        coefficient = 2750 if torch.version.hip is not None else 2200
+        whole = coefficient * height * width * vae.dtype.itemsize
+        tiled = whole
+        if (tile_h, tile_w) != (height, width):
             # Qwen 保留重叠分片（面积约为全图的 16/9）、拼好的行和最终 RGB 图。
-            elements += 4 * 3 * height * width
-        return vae_batch_size_for_budget(count, elements * vae.dtype.itemsize)
+            tiled = (2200 * tile_h * tile_w + 4 * 3 * height * width) * vae.dtype.itemsize
+        return VaeEstimate(height, width, whole, tiled)
 
     def _vae_retry_size(self, size: int, error: RuntimeError, *, retrying: bool) -> int | None:
         rocm = torch.version.hip is not None

@@ -88,29 +88,6 @@ def vram_reserve_bytes() -> int:
     return int(reserve_gib * 1024**3)
 
 
-def calculate_vae_batch_size(
-    num_samples: int,
-    latent_height: int,
-    latent_width: int,
-    dtype: torch.dtype,
-    *,
-    tile_latent_size: int | None = None,
-) -> int:
-    """按驱动报告的空闲显存和 8× AutoencoderKL 的单张解码预算估算批量。"""
-    if num_samples <= 1:
-        return 1
-
-    if tile_latent_size is not None:
-        latent_height = min(latent_height, tile_latent_size)
-        latent_width = min(latent_width, tile_latent_size)
-    # 采用 ComfyUI 的 AutoencoderKL 基础系数 2178，按 8×8 将 latent 面积换算为输出像素数。
-    # MIOpen 的卷积工作空间随输入形状和算法变化，因此不套用固定的 AMD 倍率 2.73。
-    # 在 Gentoo（gfx1201，ROCm 10.2，FAST）上实测 ZIT 单张 1024×1024 BF16 整图解码，
-    # 设置 MIOPEN_DEBUG_DISABLE_FIND_DB=1 后，扣除基线的显存峰值从 6016 降至 2434 MiB。
-    sample_bytes = 2178 * latent_height * latent_width * 8 * 8 * dtype.itemsize
-    return vae_batch_size_for_budget(num_samples, sample_bytes)
-
-
 def vae_batch_size_for_budget(num_samples: int, sample_bytes: int) -> int:
     """VAE 就位后按驱动空闲量扣除安全余量，至少尝试一张。"""
     gib = 1024**3

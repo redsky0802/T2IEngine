@@ -26,6 +26,6 @@ class PipelineCase(unittest.TestCase):
             seeds=[73, 42],
         )
         self.enterContext(patch.object(pipeline, "vacuum_memory"))
-        self.enterContext(patch.object(pipeline, "check_vram"))
+        self.enterContext(patch.object(pipeline, "check_vram", return_value=None))
         self.enterContext(patch.object(torch.cuda, "synchronize"))
         self.enterContext(patch.object(torch.Tensor, "to", new=_on_cpu))

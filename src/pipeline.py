@@ -36,8 +36,8 @@ from lora import (
     set_lora_weights,
     verify_loras,
 )
-from utils import save_image_task, vacuum_memory
-from vram import check_vram
+from utils import save_image_task, vacuum_memory, vae_batch_size_for_budget
+from vram import VaeEstimate, VramBudget, check_vram
 
 if TYPE_CHECKING:
     from diffusers.pipelines.pipeline_utils import DiffusionPipeline
@@ -93,6 +93,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         self._pipe: PipeT | None = None
         self._fp8_gemm = False
         self._checked_precompute_text: bool | None = None
+        self._vram: VramBudget | None = None
+        self._checked_decode: tuple[int, int, bool] | None = None
         self._loras: tuple[LoraSpec, ...] = ()
         self._lora_scales: CompiledLoraScales | None = None
 
@@ -125,11 +127,15 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         raise NotImplementedError
 
     @abstractmethod
+    def _vae_estimate(self, cfg: PipelineConfig, sample: torch.Tensor | None = None) -> VaeEstimate:
+        """预检按配置估算，ASYM 选批时还可以使用实际潜变量形状。"""
+        raise NotImplementedError
+
     def _vae_batch_size(
         self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
     ) -> int:
-        """估算 ASYM 解码批量。"""
-        raise NotImplementedError
+        """VAE 已就位，按实时可用显存和单张增量选批。"""
+        return vae_batch_size_for_budget(count, self._vae_estimate(cfg, sample).extra(tiling))
 
     @abstractmethod
     def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
@@ -184,7 +190,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         pipe = self.pipe
         # 若切换失败，下一次派发（包括切回原设置）也要重新读取当前空闲量。
         self._checked_precompute_text = None
-        check_vram(
+        self._checked_decode = None
+        self._vram = check_vram(
             pipe.text_encoder,
             pipe.transformer,
             pipe.vae,
@@ -192,6 +199,19 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             precompute_modules=self._precompute_modules if precompute_text else (),
         )
         self._checked_precompute_text = precompute_text
+
+    def _check_decode(self, cfg: PipelineConfig, tiling: bool) -> None:
+        # 交互模式可以原位修改 cfg，缓存值而非对象。文本驻留方式变化会重置此记录。
+        key = (cfg.width, cfg.height, tiling)
+        if self._vram is None or key == self._checked_decode:
+            return
+        self._checked_decode = None
+        pipe = self.pipe
+        available = self._vram.available(
+            self.strategy, pipe.text_encoder, pipe.transformer, pipe.vae
+        )
+        self._vram.report(self.strategy, self._vae_estimate(cfg), tiling, available)
+        self._checked_decode = key
 
     def _configure_pipeline(self) -> None:
         pipe = self.pipe
@@ -229,6 +249,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     def close(self) -> None:
         pipe, self._pipe = self._pipe, None
         self._checked_precompute_text = None
+        self._checked_decode = None
+        self._vram = None
         self._loras = ()
         self._lora_scales = None
         if pipe is None:
@@ -253,6 +275,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         ):
             logger.info("重新检查显存 | 文本预计算 %s", "开启" if cfg.precompute_text else "关闭")
             self._check_vram(cfg.precompute_text)
+        self._check_decode(cfg, vae_options.tiling)
         if cfg.loras != self._loras:
             checked = verify_loras(cfg.loras)
             if lora_key(checked) != lora_key(self._loras):

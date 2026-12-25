@@ -17,13 +17,15 @@ class VramTests(unittest.TestCase):
         self.vae = nn.Module()
         self.vae.register_buffer("lut", torch.zeros(5, dtype=torch.bfloat16), persistent=False)
 
-    def check(self, strategy: OffloadStrategy, free: int, *, precompute: bool = False) -> None:
+    def check(
+        self, strategy: OffloadStrategy, free: int, *, precompute: bool = False
+    ) -> vram.VramBudget:
         with (
             patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "mem_get_info", return_value=(free, 128)),
             patch.object(vram, "vram_reserve_bytes", return_value=4),
         ):
-            vram.check_vram(
+            return vram.check_vram(
                 self.encoder,
                 self.dit,
                 self.vae,
@@ -99,7 +101,9 @@ class VramTests(unittest.TestCase):
             "extra", torch.zeros(5), persistent=False
         )
         for strategy in (OffloadStrategy.ASYM, OffloadStrategy.TEXT):
-            self.check(strategy, 44, precompute=True)
+            budget = self.check(strategy, 44, precompute=True)
+            self.assertEqual(budget.peak(OffloadStrategy.TEXT, 8), 46)
+            self.assertEqual(budget.peak(OffloadStrategy.ASYM, 8), 44)
             with self.assertRaises(vram.VramPreflightError):
                 self.check(strategy, 43, precompute=True)
 
@@ -117,6 +121,60 @@ class VramTests(unittest.TestCase):
         self.vae.register_buffer("tail", data[4:])
         # 预计算 24，主干 20 + 8，主干与 VAE 合计 24 + 8 + 10。
         for strategy, limit in ((OffloadStrategy.ASYM, 28), (OffloadStrategy.TEXT, 42)):
-            self.check(strategy, limit, precompute=True)
+            budget = self.check(strategy, limit, precompute=True)
+            self.assertEqual(budget.decode[OffloadStrategy.TEXT], 42)
+            self.assertEqual(budget.decode[OffloadStrategy.ASYM], 18)
             with self.assertRaises(vram.VramPreflightError):
                 self.check(strategy, limit - 1, precompute=True)
+
+    def test_decode_residency(self) -> None:
+        # VAE 共 14 字节，最大直属层 10。D=24 只加在解码阶段。
+        self.vae.add_module("conv", nn.Linear(1, 1, bias=False))
+        budget = self.check(OffloadStrategy.ASYM, 60)
+        for strategy, weights, peak in (
+            (OffloadStrategy.NONE, 50, 74),
+            (OffloadStrategy.MODULE, 14, 38),
+            (OffloadStrategy.SEQ, 10, 34),
+            (OffloadStrategy.TEXT, 42, 66),
+            (OffloadStrategy.ASYM, 14, 38),
+        ):
+            with self.subTest(strategy=strategy):
+                self.assertEqual(budget.decode[strategy], weights)
+                self.assertEqual(budget.peak(strategy, 24), peak)
+        self.assertEqual(budget.peak(OffloadStrategy.ASYM, 8), 28)
+        self.assertEqual(budget.peak(OffloadStrategy.SEQ, 2), 16)
+
+    def test_decode_advisory(self) -> None:
+        strategy = OffloadStrategy.TEXT
+        budget = self.check(strategy, 64)
+        vae = vram.VaeEstimate(1024, 1024, 26, 10)
+        # TEXT 权重 38，含整图 64，安全余量 4。即使解码估算超限也只警告。
+        for available, status in ((68, "可尝试"), (67, "余量偏低"), (64, "余量偏低"), (63, "OOM")):
+            with self.subTest(available=available), self.assertLogs("vram", "INFO") as logs:
+                budget.report(strategy, vae, False, available)
+                row = next(x for x in logs.output if "TEXT " in x and "权重下限" in x)
+                self.assertIn(status, row)
+                warnings = [x for x in logs.output if x.startswith("WARNING")]
+                self.assertEqual(len(warnings), int(available < 64))
+                if warnings:
+                    self.assertIn("--vae-tiling", warnings[0])
+                    self.assertIn("--offload asym", warnings[0])
+        with self.assertNoLogs("vram", "WARNING"):
+            budget.report(strategy, vae, True, 63)
+        with self.assertLogs("vram", "WARNING") as logs:
+            budget.report(strategy, vae, True, 47)
+            budget.report(strategy, vae, False, 47)  # 开启分片仍超出预算。
+            budget.report(strategy, vram.VaeEstimate(512, 512, 10, 10), False, 47)
+        self.assertNotIn("--vae-tiling", "".join(logs.output))
+
+    def test_reuse_resident_and_managed(self) -> None:
+        budget = self.check(OffloadStrategy.NONE, 80)
+        with patch.object(torch.cuda, "mem_get_info", return_value=(34, 128)) as mem:
+            self.assertEqual(budget.available(OffloadStrategy.NONE), 80)
+            mem.assert_not_called()
+            self.assertEqual(budget.available(OffloadStrategy.NONE), 80)
+            # 卸载后 meta 参数没有可统计的存储，CPU 权重也不能计入可用量。
+            layer = nn.Linear(64, 64, device="meta")
+            with patch.object(torch.Tensor, "data_ptr", side_effect=AssertionError):
+                for strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+                    self.assertEqual(budget.available(strategy, layer, self.vae), 34)

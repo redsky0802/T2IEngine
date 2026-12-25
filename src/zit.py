@@ -9,7 +9,8 @@ import torch
 
 from config import ModelType, PipelineConfig
 from pipeline import DiffusersPipeline
-from utils import calculate_vae_batch_size, resolve_attention_backend
+from utils import resolve_attention_backend
+from vram import VaeEstimate
 
 if TYPE_CHECKING:
     from diffusers.pipelines.z_image.pipeline_output import ZImagePipelineOutput
@@ -88,16 +89,24 @@ class ZitPipeline(
             return cast(torch.Tensor, output.images)
         return cast("Image.Image", output.images[0])
 
-    def _vae_batch_size(
-        self, count: int, sample: torch.Tensor, cfg: PipelineConfig, tiling: bool
-    ) -> int:
-        height, width = sample.shape[-2:]
-        return calculate_vae_batch_size(
-            count,
+    def _vae_estimate(self, cfg: PipelineConfig, sample: torch.Tensor | None = None) -> VaeEstimate:
+        scale = self.pipe.vae_scale_factor
+        if sample is None:
+            # ZImagePipeline 要求输入尺寸为 2 × scale 的整数倍。
+            height, width = cfg.height, cfg.width
+        else:
+            height, width = (n * scale for n in sample.shape[-2:])
+        tile = self.pipe.vae.tile_latent_min_size * scale
+        # 采用 ComfyUI 的 AutoencoderKL 基础系数 2178，按 8×8 将 latent 面积换算为输出像素数。
+        # MIOpen 的卷积工作空间随输入形状和算法变化，因此不套用固定的 AMD 倍率 2.73。
+        # 在 Gentoo（gfx1201，ROCm 10.2，FAST）上实测 ZIT 单张 1024×1024 BF16 整图解码，
+        # 设置 MIOPEN_DEBUG_DISABLE_FIND_DB=1 后，扣除基线的显存峰值从 6016 降至 2434 MiB。
+        per_pixel = 2178 * self.pipe.vae.dtype.itemsize
+        return VaeEstimate(
             height,
             width,
-            self.pipe.vae.dtype,
-            tile_latent_size=self.pipe.vae.tile_latent_min_size if tiling else None,
+            per_pixel * height * width,
+            per_pixel * min(height, tile) * min(width, tile),
         )
 
     def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:

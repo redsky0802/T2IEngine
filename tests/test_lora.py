@@ -79,7 +79,7 @@ class LoraTests(unittest.TestCase):
         with (
             patch.object(ZitPipeline, "_load_pipeline", return_value=pipe) as load,
             patch.object(ZitPipeline, "_run", side_effect=lambda c, _: c.format_filename(42, "x")),
-            patch("pipeline.check_vram"),
+            patch("pipeline.check_vram", return_value=None),
             patch("lora._load_one") as inject,
             patch("hashlib.file_digest", wraps=hashlib.file_digest) as digest,
         ):
@@ -120,6 +120,7 @@ class LoraTests(unittest.TestCase):
         cfg = PipelineConfig(loras=(LoraSpec(str(self.a)),), outdir=self.root)
         pipe = MagicMock()
         steps = MagicMock()
+        steps.preflight.return_value = None
         steps.attach_mock(pipe, "pipe")
         with (
             patch.object(ZitPipeline, "_load_pipeline", return_value=pipe) as load,
@@ -162,7 +163,7 @@ class LoraTests(unittest.TestCase):
                 ZitPipeline, "_load_pipeline", side_effect=[MagicMock(), MagicMock()]
             ) as load,
             patch.object(ZitPipeline, "_run") as run,
-            patch("pipeline.check_vram") as preflight,
+            patch("pipeline.check_vram", return_value=None) as preflight,
             patch("lora._load_one", side_effect=[None, ValueError("bad layer"), None, None]),
         ):
             with self.assertRaisesRegex(LoraError, "b.safetensors.*bad layer"):

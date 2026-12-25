@@ -1,6 +1,7 @@
-"""在 CPU 加载完成后、安装卸载钩子前，检查各策略的显存下限。"""
+"""预检驻留权重下限，按本次尺寸和分片设置估算单张 VAE 解码峰值。"""
 
 import logging
+from dataclasses import dataclass
 from itertools import chain
 
 import torch
@@ -17,11 +18,126 @@ class VramPreflightError(MemoryError):
     """当前空闲显存不足以容纳所选策略需要同时驻留的权重。"""
 
 
-def _weight_bytes(*modules: nn.Module, recurse: bool = True) -> int:
+@dataclass(frozen=True, slots=True)
+class VaeEstimate:
+    """实际解码尺寸及两种模式下每张图的额外字节数，均不含权重。"""
+
+    height: int
+    width: int
+    whole: int
+    tiled: int
+
+    def extra(self, tiling: bool) -> int:
+        return self.tiled if tiling else self.whole
+
+
+@dataclass(slots=True)
+class VramBudget:
+    """在安装卸载钩子前统计，只保留字节数，避免持有模型或读取 meta 参数。"""
+
+    required: dict[OffloadStrategy, int]
+    decode: dict[OffloadStrategy, int]
+    initial_free: int | None
+    reserve: int
+
+    def peak(self, strategy: OffloadStrategy, extra: int) -> int:
+        return max(self.required[strategy], self.decode[strategy] + extra)
+
+    def available(self, strategy: OffloadStrategy, *components: nn.Module) -> int:
+        # 第一次派发沿用安装钩子和搬运权重前的读数。之后重检时只加回已驻留的权重。
+        if self.initial_free is not None:
+            free, self.initial_free = self.initial_free, None
+            return free
+        free, _ = torch.cuda.mem_get_info()
+        resident = 0
+        if strategy == OffloadStrategy.NONE:
+            resident = self.required[strategy]
+        elif strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+            # Accelerate 可能留下常驻 buffer，跳过 CPU 和 meta 张量。
+            resident = _weight_bytes(*components, cuda_only=True)
+        logger.info(
+            "复用管线显存预检 | 空闲 %.1f MiB，已驻留权重 %.1f MiB，安全余量 %.1f MiB",
+            free / _MIB,
+            resident / _MIB,
+            self.reserve / _MIB,
+        )
+        return free + resident
+
+    def check_weights(self, strategy: OffloadStrategy, available: int) -> None:
+        if self.required[strategy] <= available:
+            return
+        self._table(available)
+        hint = "请释放显存或更换模型"
+        for alternative in (OffloadStrategy.ASYM, OffloadStrategy.SEQ):
+            if self.required[alternative] <= available:
+                hint = f"请手动指定 --offload {alternative.value}"
+                break
+        raise VramPreflightError(
+            f"{strategy.name} 至少需要 {self.required[strategy] / _MIB:.1f} MiB 显存，"
+            f"当前可用 {available / _MIB:.1f} MiB。{hint}"
+        )
+
+    def _table(self, available: int, extra: int | None = None) -> None:
+        logger.info("各策略显存预检（SEQ 按最大单层估算，不含编码和采样激活）")
+        for option, size in self.required.items():
+            peak = self.peak(option, extra) if extra is not None else size
+            if size > available:
+                status = "显存不足"
+            elif peak > available:
+                status = "解码有 OOM 风险"
+            elif peak + self.reserve > available:
+                status = "余量偏低"
+            else:
+                status = "可尝试"
+            estimate = f" | 含单张解码 {peak / _MIB:8.1f} MiB" if extra is not None else ""
+            logger.info(
+                "  %-6s 权重下限 %8.1f MiB%s  %s", option.name, size / _MIB, estimate, status
+            )
+
+    def report(
+        self, strategy: OffloadStrategy, vae: VaeEstimate, tiling: bool, available: int
+    ) -> None:
+        self.check_weights(strategy, available)
+        extra = vae.extra(tiling)
+        mode = "整图"
+        if tiling:
+            mode = "分片" if vae.tiled != vae.whole else "整图（未超过分片阈值）"
+        logger.info(
+            "VAE 单张预检 | %dx%d %s | 额外 %.1f MiB | %s 解码阶段 %.1f MiB | 可用 %.1f MiB",
+            vae.width,
+            vae.height,
+            mode,
+            extra / _MIB,
+            strategy.name,
+            (self.decode[strategy] + extra) / _MIB,
+            available / _MIB,
+        )
+        self._table(available, extra)
+        peak = self.peak(strategy, extra)
+        if peak > available:
+            hints: list[str] = []
+            if not tiling and self.peak(strategy, vae.tiled) <= available:
+                hints.append("--vae-tiling")
+            if strategy in (OffloadStrategy.NONE, OffloadStrategy.TEXT) and (
+                self.peak(OffloadStrategy.ASYM, extra) <= available
+            ):
+                hints.append("--offload asym")
+            hint = "可尝试 " + " 或 ".join(hints) if hints else "可降低分辨率或释放显存"
+            logger.warning(
+                "%s 单张解码估算超出可用显存 %.1f MiB，仍按当前配置运行。%s",
+                strategy.name,
+                (peak - available) / _MIB,
+                hint,
+            )
+
+
+def _weight_bytes(*modules: nn.Module, recurse: bool = True, cuda_only: bool = False) -> int:
     """按实际 dtype 统计参数和 buffer，合并共享权重及重叠切片的字节区间。"""
     spans: list[tuple[int, int]] = []
     for module in modules:
         for tensor in chain(module.parameters(recurse=recurse), module.buffers(recurse=recurse)):
+            if cuda_only and not tensor.is_cuda:
+                continue
             start = tensor.data_ptr()
             spans.append((start, start + tensor.numel() * tensor.element_size()))
 
@@ -39,7 +155,7 @@ def check_vram(
     strategy: OffloadStrategy,
     *,
     precompute_modules: tuple[str, ...] = (),
-) -> None:
+) -> VramBudget:
     """按阶段检查驻留权重。precompute_modules 指采样前单独迁入的 DiT 直属子模块。"""
     if not torch.cuda.is_available():
         raise RuntimeError("未检测到可用的 CUDA 或 ROCm 设备，无法执行显存预检")
@@ -60,18 +176,24 @@ def check_vram(
         prep, sampling = 0, dit
         sampling_vae = _weight_bytes(transformer, vae)
     # SEQ 按最大单层的直属参数和 buffer 估算，父层及常驻 buffer 可能额外占用显存。
-    layer = max(
-        _weight_bytes(module, recurse=False)
+    encoder_layer, dit_layer, vae_layer = (
+        max(_weight_bytes(module, recurse=False) for module in component.modules())
         for component in components
-        for module in component.modules()
     )
     required = {
         OffloadStrategy.NONE: _weight_bytes(*components),
         OffloadStrategy.MODULE: max(text, dit, decoder),
-        OffloadStrategy.SEQ: layer,
+        OffloadStrategy.SEQ: max(encoder_layer, dit_layer, vae_layer),
         # TEXT 逐张解码时 DiT 仍驻留。即使权重能放下，VAE 的激活和卷积工作空间也可能导致 OOM。
         OffloadStrategy.TEXT: max(text, prep, sampling_vae),
         OffloadStrategy.ASYM: max(text, prep, sampling, decoder),
+    }
+    decode = {
+        OffloadStrategy.NONE: required[OffloadStrategy.NONE],
+        OffloadStrategy.MODULE: decoder,
+        OffloadStrategy.SEQ: vae_layer,
+        OffloadStrategy.TEXT: sampling_vae,
+        OffloadStrategy.ASYM: decoder,
     }
     free, _ = torch.cuda.mem_get_info()
     reserve = vram_reserve_bytes()
@@ -90,23 +212,6 @@ def check_vram(
             sampling / _MIB,
             sampling_vae / _MIB,
         )
-    logger.info("各策略的权重下限（SEQ 仅计最大单层，不含激活和临时显存）")
-    for option, size in required.items():
-        if size > free:
-            status = "显存不足"
-        elif size + reserve > free:
-            status = "余量偏低"
-        else:
-            status = "可尝试"
-        logger.info("  %-6s %8.1f MiB  %s", option.name, size / _MIB, status)
-
-    if required[strategy] > free:
-        hint = "请释放显存或更换模型"
-        for alternative in (OffloadStrategy.ASYM, OffloadStrategy.SEQ):
-            if required[alternative] <= free:
-                hint = f"请手动指定 --offload {alternative.value}"
-                break
-        raise VramPreflightError(
-            f"{strategy.name} 至少需要 {required[strategy] / _MIB:.1f} MiB 显存，"
-            f"当前空闲 {free / _MIB:.1f} MiB。{hint}"
-        )
+    budget = VramBudget(required, decode, free, reserve)
+    budget.check_weights(strategy, free)
+    return budget
