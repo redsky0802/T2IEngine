@@ -67,13 +67,17 @@ ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批
 
 ### scaled-v2 FP8 与紧凑注意力
 
-在 `[model]` 保留 `model_type` 和 `model_id`，将 K2T 选项放到子表。下例显式开启加速。
+在 `[model]` 保留 `model_type` 和 `model_id`，将 K2T 选项放到子表。
+下例显式开启两项加速，完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
 
 ```toml
 [model.k2t]
 gemm = "fp8"
 precompute_text = true
 attention = "compact-gqa"
+
+[model.k2t.fp8]
+down_layout = "aw64"
 ```
 
 旧配置和历史归档中的 `model.fp8_gemm`、`model.precompute_text` 仍可读取，不能与新子表混用。
@@ -88,6 +92,11 @@ attention = "compact-gqa"
 
 删除 PAD 会改变参与张量级 FP8 峰值归约的行，注意力内核的舍入也可能改变。
 同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
+
+`[model.k2t.fp8]` 仅在 `gemm = "fp8"` 时可用。`down_layout` 默认 `native`，
+可独立改为 [aw64 行距特化](K2T-AW64.md)。它只调整主干的 `ff.down`，
+无需重新制作模型。ASYM 复用首次装配的权重。`seq` 会逐参数替换权重，
+不能保留行距，请使用 `native` 布局。仅切换注意力或布局也会重新初始化管线。
 
 ### 显存预检
 

@@ -1,0 +1,25 @@
+[model]
+model_type = "k2t"
+model_id = "~/ai/k2t-scaled-v2"
+
+[model.k2t]
+gemm = "fp8"
+precompute_text = true
+# native 保留 PAD 与联合掩码。compact-gqa 可能改变同一 seed 的画面。
+attention = "compact-gqa"
+
+[model.k2t.fp8]
+# native 使用原行距。aw64 仅对主干 ff.down 调整激活和权重的物理行距。
+down_layout = "aw64"
+
+[generation]
+width = 1024
+height = 1024
+count = 1
+seeds = [42]
+steps = 8
+outdir = "./outputs"
+prefix = "k2t-fp8-compact-aw64"
+
+[prompts]
+sample = "A red tram crossing a stone bridge in the rain at dusk. Warm light from the tram windows reflects in the river below."

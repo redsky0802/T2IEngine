@@ -53,6 +53,7 @@ class K2TKernels:
     """随管线实例固定的 K2T 特化选项。文本预计算仍可逐次切换。"""
 
     attention: str = "native"
+    down_layout: str = "native"
 
     def validate(
         self, fp8_gemm: bool, precompute_text: bool, strategy: OffloadStrategy | None = None
@@ -64,6 +65,14 @@ class K2TKernels:
                 raise FP8GemmError("compact-gqa 需要 scaled-v2、gemm = 'fp8' 和 precompute_text = true")
             if strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
                 raise FP8GemmError("compact-gqa 需要文本预计算，请使用 asym、text 或 none")
+        if self.down_layout not in ("native", "aw64"):
+            raise FP8GemmError("model.k2t.fp8.down_layout 仅支持 native 或 aw64")
+        if self.down_layout == "aw64":
+            if not fp8_gemm:
+                raise FP8GemmError("aw64 需要 scaled-v2 和 gemm = 'fp8'")
+            if strategy == OffloadStrategy.SEQ:
+                # Accelerate 逐参数替换会绕过模块迁移，丢失权重行距。
+                raise FP8GemmError("seq 不保留 aw64 行距，请改用 native 布局或其他卸载策略")
 
 
 def _parse_k2t(model: dict[str, Any], model_type: ModelType) -> tuple[bool, bool, K2TKernels]:
@@ -75,13 +84,22 @@ def _parse_k2t(model: dict[str, Any], model_type: ModelType) -> tuple[bool, bool
         if "fp8_gemm" in model or "precompute_text" in model:
             raise ValueError("[model.k2t] 不能与旧版 model.fp8_gemm 或 model.precompute_text 混用")
         table = model["k2t"]
-        if not isinstance(table, dict) or table.keys() - {"gemm", "precompute_text", "attention"}:
+        fields = {"gemm", "precompute_text", "attention", "fp8"}
+        if not isinstance(table, dict) or table.keys() - fields:
             raise ValueError("请检查 [model.k2t] 的字段")
         gemm = table.get("gemm", "bf16")
         if gemm not in ("bf16", "fp8"):
             raise FP8GemmError("model.k2t.gemm 仅支持 bf16 或 fp8")
         fp8 = gemm == "fp8"
-        kernels = K2TKernels(attention=table.get("attention", "native"))
+        if "fp8" in table and not fp8:
+            raise FP8GemmError("[model.k2t.fp8] 需要 gemm = 'fp8'")
+        options = table.get("fp8", {})
+        if not isinstance(options, dict) or options.keys() - {"down_layout"}:
+            raise ValueError("[model.k2t.fp8] 仅支持 down_layout")
+        kernels = K2TKernels(
+            attention=table.get("attention", "native"),
+            down_layout=options.get("down_layout", "native"),
+        )
     else:
         # 保留已有配置与历史出图归档的读取能力。
         table = model
@@ -234,6 +252,8 @@ class PipelineConfig:
                 "precompute_text": self.precompute_text,
                 "attention": self.k2t.attention,
             }
+            if self.fp8_gemm:
+                data["model"]["k2t"]["fp8"] = {"down_layout": self.k2t.down_layout}
         if self.loras:
             data["loras"] = [spec.to_dict() for spec in self.loras]
         return data

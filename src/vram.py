@@ -139,7 +139,20 @@ def _weight_bytes(*modules: nn.Module, recurse: bool = True, cuda_only: bool = F
             if cuda_only and not tensor.is_cuda:
                 continue
             start = tensor.data_ptr()
-            spans.append((start, start + tensor.numel() * tensor.element_size()))
+            size = tensor.numel() * tensor.element_size()
+            # K2T 的 FP8 下投影按完整物理行迁移，包括最后一行的填充。
+            # 只在行距和行数恰好覆盖底层存储时计入，避免把其他权重算进来。
+            if (
+                tensor.dtype == torch.float8_e4m3fn
+                and tensor.ndim == 2
+                and tensor.stride(1) == 1
+                and tensor.stride(0) > tensor.shape[1]
+                and tensor.storage_offset() == 0
+            ):
+                pitched = tensor.shape[0] * tensor.stride(0) * tensor.element_size()
+                if tensor.untyped_storage().nbytes() == pitched:
+                    size = pitched
+            spans.append((start, start + size))
 
     total = end = 0
     for start, stop in sorted(spans):

@@ -12,6 +12,10 @@ precompute_text = true
 # compact-gqa 需要 fp8、文本预计算和 Flash GQA。同 seed 的画面可能变化。
 attention = "native"
 
+# 仅在 gemm = "fp8" 时可启用。完整加速配置见 k2t-fp8.toml。
+# [model.k2t.fp8]
+# down_layout = "aw64"
+
 # 仅支持本地 DiT LoRA（含 TextFusion），按配置顺序叠加，不合并到 FP8 权重。
 # 同一语法也适用于 diffusion_model.txtfusion.projector.diff（[1, 12] 直接增量）。
 # [[loras]]

@@ -67,7 +67,7 @@ class FP8Tests(unittest.TestCase):
             engine.init_pipeline(str(out), *args, fp8_gemm=True)
         with patch("models.k2t_fp8.check_fp8_gemm") as check:
             engine.init_pipeline(str(out), *args, fp8_gemm=True)
-            check.assert_called_once_with("cuda")
+            check.assert_called_once_with("cuda", aw64=False)
             dit = engine.pipe.transformer
             self.assertEqual(sum(isinstance(m, FP8Linear) for m in dit.modules()), 8)
             self.assertFalse(any(isinstance(m, FP8Linear) for m in dit.text_fusion.modules()))

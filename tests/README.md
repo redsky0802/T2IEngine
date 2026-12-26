@@ -11,6 +11,7 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 | --- | --- |
 | `test_models.py`、`test_k2t.py`、`test_k2t_fp8.py` | 权重打包、回读、采样、FP8 和编译引用释放 |
 | `test_k2t_text.py` | 文本预计算、掩码与有效后缀、Flash GQA 参数、热身和多种子复用、LoRA 强度切换与中断恢复 |
+| `test_k2t_aw64.py` | 下投影行距、量化输出、LoRA、显存计数、反复迁移与中断 |
 | `test_lora.py`、`test_lora_models.py` | 配置、校验、会话复用、PEFT 和强度更新 |
 | `test_pipeline.py`、`test_vram.py` | 卸载、编译、管线生命周期、归档和显存准入 |
 | `test_k2t_vae.py` | 解码预算、缩批上限、异常传播和缓存清理 |
@@ -24,6 +25,22 @@ CPU Inductor 编译微型 scaled v2 模型，需要本地 C++ 工具链。它对
 
 ```bash
 T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
+```
+
+### aw64 实卡往返
+
+在支持 FP8 GEMM 的设备上可额外检查真实尺寸的单层 Down。此项不加载模型。
+它按 ASYM 的 `_resident` 往返 5 次，交替使用两种 M，检查行距、行尾标记和 BF16 输出。
+
+```bash
+T2I_TEST_AW64=1 python3 -B -m unittest tests.test_k2t_aw64 -v
+```
+
+整模检查使用仓库的 `k2t-fp8.toml`。在同一管线中连续运行多个 VAE 用例，
+可以覆盖采样、卸载、解码和再次驻留。下方的分批验收值针对 16 GiB 的测试环境。
+
+```bash
+python3 -B -m tests.longrun.vae --k2t k2t-fp8.toml --cases V1 V3 --rounds 3
 ```
 
 ## 实卡长测

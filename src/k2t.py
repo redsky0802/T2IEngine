@@ -67,20 +67,25 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             try:
                 pipe = load_k2t_pipeline(model_id, scaled_only=True)
             except ValueError as exc:
-                raise FP8GemmError(f"fp8_gemm 需要 K2T scaled 目录，{exc}") from exc
+                raise FP8GemmError(f"FP8 GEMM 需要 K2T scaled-v2 目录，{exc}") from exc
 
             from models.k2t_fp8 import check_fp8_gemm, enable_fp8_gemm
 
+            aw64 = self._k2t.down_layout == "aw64"
             try:
-                check_fp8_gemm("cuda")
-                count = enable_fp8_gemm(pipe.transformer)
+                check_fp8_gemm("cuda", aw64=aw64)
+                count = enable_fp8_gemm(pipe.transformer, aw64=aw64)
             except torch.cuda.OutOfMemoryError:
                 raise
             except (RuntimeError, ValueError) as exc:
                 raise FP8GemmError(
-                    f"FP8 GEMM 初始化失败，请检查设备或关闭 fp8_gemm。{exc}"
+                    f"FP8 GEMM 初始化失败，请检查设备或改用 gemm = 'bf16'。{exc}"
                 ) from exc
-            logger.info("K2T 主干 | FP8 GEMM | %d 层 | E4M3 × E4M3 → BF16", count)
+            logger.info(
+                "K2T 主干 | FP8 GEMM | %d 层 | E4M3 × E4M3 → BF16 | ff.down %s",
+                count,
+                self._k2t.down_layout,
+            )
         else:
             pipe = load_k2t_pipeline(model_id)
             logger.info("K2T 主干 | BF16 GEMM")
