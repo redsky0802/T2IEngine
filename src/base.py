@@ -4,8 +4,10 @@ from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
 from config import (
+    DEFAULT_K2T_KERNELS,
     DEFAULT_VAE_OPTIONS,
     CompileMode,
+    K2TKernels,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
@@ -49,6 +51,7 @@ class BasePipeline(ABC):
         *,
         fp8_gemm: bool = False,
         precompute_text: bool = False,
+        k2t: K2TKernels = DEFAULT_K2T_KERNELS,
     ) -> None:
         """按首次任务预检并初始化管线，后续派发可以切换文本预计算。"""
         raise NotImplementedError

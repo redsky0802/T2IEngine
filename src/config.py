@@ -49,11 +49,65 @@ class CompileMode(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class K2TKernels:
+    """随管线实例固定的 K2T 特化选项。文本预计算仍可逐次切换。"""
+
+    attention: str = "native"
+
+    def validate(
+        self, fp8_gemm: bool, precompute_text: bool, strategy: OffloadStrategy | None = None
+    ) -> None:
+        if self.attention not in ("native", "compact-gqa"):
+            raise FP8GemmError("model.k2t.attention 仅支持 native 或 compact-gqa")
+        if self.attention == "compact-gqa":
+            if not fp8_gemm or not precompute_text:
+                raise FP8GemmError("compact-gqa 需要 scaled-v2、gemm = 'fp8' 和 precompute_text = true")
+            if strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
+                raise FP8GemmError("compact-gqa 需要文本预计算，请使用 asym、text 或 none")
+
+
+def _parse_k2t(model: dict[str, Any], model_type: ModelType) -> tuple[bool, bool, K2TKernels]:
+    if model_type == ModelType.K2T and model.keys() & {"gemm", "attention", "down_layout", "fp8"}:
+        raise ValueError("请将 K2T 内核选项放在 [model.k2t] 子表中")
+    if "k2t" in model:
+        if model_type != ModelType.K2T:
+            raise ValueError("[model.k2t] 仅支持 K2T")
+        if "fp8_gemm" in model or "precompute_text" in model:
+            raise ValueError("[model.k2t] 不能与旧版 model.fp8_gemm 或 model.precompute_text 混用")
+        table = model["k2t"]
+        if not isinstance(table, dict) or table.keys() - {"gemm", "precompute_text", "attention"}:
+            raise ValueError("请检查 [model.k2t] 的字段")
+        gemm = table.get("gemm", "bf16")
+        if gemm not in ("bf16", "fp8"):
+            raise FP8GemmError("model.k2t.gemm 仅支持 bf16 或 fp8")
+        fp8 = gemm == "fp8"
+        kernels = K2TKernels(attention=table.get("attention", "native"))
+    else:
+        # 保留已有配置与历史出图归档的读取能力。
+        table = model
+        fp8 = model.get("fp8_gemm", False)
+        if not isinstance(fp8, bool):
+            raise FP8GemmError("model.fp8_gemm 必须为布尔值")
+        if fp8 and model_type != ModelType.K2T:
+            raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
+        kernels = K2TKernels()
+
+    precompute = table.get("precompute_text", False)
+    if not isinstance(precompute, bool):
+        raise TypeError("precompute_text 必须为布尔值")
+    if precompute and model_type != ModelType.K2T:
+        raise ValueError("precompute_text 仅支持 K2T")
+    kernels.validate(fp8, precompute)
+    return fp8, precompute, kernels
+
+
+@dataclass(frozen=True, slots=True)
 class VaeDecodeOptions:
     parallel: bool = True
     tiling: bool = False
 
 
+DEFAULT_K2T_KERNELS = K2TKernels()
 DEFAULT_VAE_OPTIONS = VaeDecodeOptions()
 DEFAULT_MODEL_TYPE: ModelType = ModelType.ZIT
 DEFAULT_OFFLOAD_STRATEGY: OffloadStrategy = OffloadStrategy.ASYM
@@ -149,6 +203,7 @@ class PipelineConfig:
     loras: tuple[LoraSpec, ...] = ()
     fp8_gemm: bool = False
     precompute_text: bool = False
+    k2t: K2TKernels = DEFAULT_K2T_KERNELS
     # 内部运行态记录：通过命名回调收集实际执行的随机种子
     _executed_seeds: list[int] = field(default_factory=list, init=False, repr=False)
 
@@ -174,8 +229,11 @@ class PipelineConfig:
             "prompts": self.prompts,
         }
         if self.model_type == ModelType.K2T:
-            data["model"]["fp8_gemm"] = self.fp8_gemm
-            data["model"]["precompute_text"] = self.precompute_text
+            data["model"]["k2t"] = {
+                "gemm": "fp8" if self.fp8_gemm else "bf16",
+                "precompute_text": self.precompute_text,
+                "attention": self.k2t.attention,
+            }
         if self.loras:
             data["loras"] = [spec.to_dict() for spec in self.loras]
         return data
@@ -198,17 +256,7 @@ class PipelineConfig:
         else:
             model_type = default_inst.model_type
 
-        fp8_gemm = model_data.get("fp8_gemm", False)
-        if not isinstance(fp8_gemm, bool):
-            raise FP8GemmError("model.fp8_gemm 必须为布尔值")
-        if fp8_gemm and model_type != ModelType.K2T:
-            raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
-
-        precompute_text = model_data.get("precompute_text", False)
-        if not isinstance(precompute_text, bool):
-            raise TypeError("model.precompute_text 必须为布尔值")
-        if precompute_text and model_type != ModelType.K2T:
-            raise ValueError("precompute_text 仅支持 K2T")
+        fp8_gemm, precompute_text, k2t = _parse_k2t(model_data, model_type)
 
         outdir_val: Any = gen_data.get("outdir")
         outdir_path: Path = (
@@ -236,6 +284,7 @@ class PipelineConfig:
             model_id=str(model_data.get("model_id") or default_inst.model_id),
             fp8_gemm=fp8_gemm,
             precompute_text=precompute_text,
+            k2t=k2t,
             width=int(gen_data.get("width") or default_inst.width),
             height=int(gen_data.get("height") or default_inst.height),
             count=int(gen_data.get("count") or default_inst.count),

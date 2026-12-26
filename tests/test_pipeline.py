@@ -138,7 +138,7 @@ class PipelineTests(PipelineCase):
                     engine.dispatch_pipeline(self.cfg, VaeDecodeOptions(tiling=True))
                     engine.close()
                 archived = tomllib.loads((self.cfg.outdir / f"{self.cfg.prefix}.toml").read_text())
-                self.assertFalse(archived["model"]["precompute_text"])
+                self.assertFalse(archived["model"]["k2t"]["precompute_text"])
                 self.assertEqual(self.cfg.precompute_text, managed)
                 pipe.transformer.set_attention_backend.assert_called_once_with("native")
                 pipe.vae.enable_tiling.assert_called_once()
@@ -499,3 +499,37 @@ class PipelineTests(PipelineCase):
         assert path is not None
         saved = tomllib.loads(path.read_text(encoding="utf-8"))
         self.assertTrue(PipelineConfig.from_toml_dict(saved).fp8_gemm)
+
+    def test_compact_gqa_config_and_session(self) -> None:
+        options = {"gemm": "fp8", "attention": "compact-gqa", "precompute_text": True}
+        model = {"model_type": "k2t", "k2t": options}
+        cfg = PipelineConfig.from_toml_dict({"model": model})
+        self.assertEqual(PipelineConfig.from_toml_dict(cfg.to_toml_dict()), cfg)
+        for invalid in (
+            {"model_type": "zit", "k2t": options},
+            {**model, "fp8_gemm": True},
+            {**model, "k2t": {**options, "gemm": "bf16"}},
+            {**model, "k2t": {**options, "precompute_text": False}},
+            {**model, "k2t": {**options, "attention": "compact"}},
+            {**model, "k2t": {**options, "gemm": "fp16"}},
+            {**model, "k2t": {**options, "attn": "native"}},
+        ):
+            with self.subTest(model=invalid), self.assertRaises(ValueError):
+                PipelineConfig.from_toml_dict({"model": invalid})
+        for strategy in (OffloadStrategy.SEQ, OffloadStrategy.MODULE):
+            with self.assertRaisesRegex(ValueError, "compact-gqa"):
+                K2TPipeline().init_pipeline(
+                    "unused", strategy, CompileMode.NONE,
+                    fp8_gemm=True, precompute_text=True, k2t=cfg.k2t,
+                )
+        first, second = MagicMock(), MagicMock()
+        session = PipelineSession()
+        self.addCleanup(session.close)
+        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions())
+        with patch.object(BasePipeline, "create", side_effect=[first, second]):
+            session.run(replace(cfg, k2t=replace(cfg.k2t, attention="native")), *args)
+            session.run(cfg, *args)
+            session.run(replace(cfg, width=768), *args)
+        first.close.assert_called_once()
+        self.assertEqual(second.init_pipeline.call_args.kwargs["k2t"], cfg.k2t)
+        self.assertEqual(second.dispatch_pipeline.call_count, 2)

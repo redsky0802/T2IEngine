@@ -29,7 +29,7 @@ python -m models k2t build --stats
 python -m models k2t check
 ```
 
-输入使用官方 Turbo 的完整 Diffusers 目录。只量化主干 block 的线性权重，每个矩阵搭配一个 FP32 标量，取 2 的整数次幂。默认逐层还原为 BF16，支持原生 FP8 GEMM 的设备可在引擎配置里开启 `fp8_gemm`。v2 按 Diffusers 的 BF16 路径保存调制表和 12 层文本融合投影，归一化权重与缩放因子仍用 FP32。`--stats` 额外报告三个矩阵的归零率和相对 L2 误差。
+输入使用官方 Turbo 的完整 Diffusers 目录。只量化主干 block 的线性权重，每个矩阵搭配一个 FP32 标量，取 2 的整数次幂。默认逐层还原为 BF16，支持原生 FP8 GEMM 的设备可在 `[model.k2t]` 中设置 `gemm = "fp8"`。v2 按 Diffusers 的 BF16 路径保存调制表和 12 层文本融合投影，归一化权重与缩放因子仍用 FP32。`--stats` 额外报告三个矩阵的归零率和相对 L2 误差。
 
 打包器重新生成 `model_index.json`。它保留原版的 tokenizer、scheduler、文本编码器、VAE 声明和可选的 `text_encoder_select_layers`，设置 `is_distilled=true` 和 `patch_size=2`。Transformer 固定声明为 `["models.k2t_scaled", "K2TScaledTransformer"]`。
 
@@ -65,6 +65,30 @@ K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。�
 
 ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批解码。`--no-vae-parallel` 可切换为逐张解码。`--vae-tiling` 使用 VAE 自带的分片参数。
 
+### scaled-v2 FP8 与紧凑注意力
+
+在 `[model]` 保留 `model_type` 和 `model_id`，将 K2T 选项放到子表。下例显式开启加速。
+
+```toml
+[model.k2t]
+gemm = "fp8"
+precompute_text = true
+attention = "compact-gqa"
+```
+
+旧配置和历史归档中的 `model.fp8_gemm`、`model.precompute_text` 仍可读取，不能与新子表混用。
+新归档统一写子表。省略时使用 BF16、逐步文本融合和 `native` 注意力。
+原版只支持 BF16。scaled-v2 的 `gemm = "fp8"` 使用 E4M3 激活和权重，输出 BF16。
+
+默认的 `native` 保留全部文本行。可选的 `compact-gqa` 要求 scaled-v2 FP8、文本预计算和
+`asym`、`text` 或 `none`。完整文本先经过带掩码的融合与投影，再在 CPU 按布尔掩码
+依次保留有效行，包括 PAD 后面的后缀。图像位置仍由 Diffusers 按网格生成。
+每条提示词单独采样，主干不展开 KV 头，限定使用无掩码的 Flash GQA。
+设备不支持时请显式改回 `native`。此路径不处理区域掩码或含不同长度的混合批次。
+
+删除 PAD 会改变参与张量级 FP8 峰值归约的行，注意力内核的舍入也可能改变。
+同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
+
 ### 显存预检
 
 ZIT 和 K2T 都显示权重下限和包含单张 VAE 解码的估算值。后者取权重下限与
@@ -82,11 +106,11 @@ TEXT 解码时主干仍在显卡上，ASYM 已卸载主干。NONE 计入全部�
 
 ### 预计算文本融合
 
-在 `[model]` 中设置 `precompute_text = true`。仓库的 `k2t.toml` 已开启。
+在 `[model.k2t]` 中设置 `precompute_text = true`。仓库的 `k2t.toml` 已开启。
 其他配置如果省略该字段，保留逐步融合。这个选项适用于原版和 scaled v2，
-与 `fp8_gemm` 相互独立。独立的 Diffusers Pipeline 仍逐步融合。
+可配合两种 GEMM。独立的 Diffusers Pipeline 仍逐步融合。
 
-每次运行在应用当前 LoRA 强度后，逐条执行 `text_fusion` 和 `txt_in`。保留全部文本位置、
+每次运行在应用当前 LoRA 强度后，逐条执行 `text_fusion` 和 `txt_in`。`native` 保留全部文本位置、
 原始布尔 mask 和 RoPE 位置。融合结果缓存在 CPU，仅本次预热和全部 seed 共用。
 每次派发重新计算，切换开关时可复用管线。
 
@@ -103,9 +127,10 @@ TEXT 解码时主干仍在显卡上，ASYM 已卸载主干。NONE 计入全部�
 - NONE 保持所有权重驻留，只省去重复计算。
 - MODULE、SEQ 仍由 Accelerate 处理完整的 DiT，自动使用逐步融合并归档为 `false`。
 
-交互模式下切换 `precompute_text` 可复用同一条管线。ASYM、TEXT 在开关变化时重新读取
+交互模式下使用 `native` 时切换 `precompute_text` 可复用同一条管线。ASYM、TEXT 在开关变化时重新读取
 空闲显存。若权重放不下，本次任务在写入配置归档前停止，返回命令提示符。可切回原配置，
-也可释放显存后重试。直接使用 Python 接口时，初始化请传入 `precompute_text=cfg.precompute_text`。
+也可释放显存后重试。直接使用 Python 接口时，初始化请传入
+`fp8_gemm=cfg.fp8_gemm, precompute_text=cfg.precompute_text, k2t=cfg.k2t`。
 
 对照时使用同一套 v2 权重、分辨率、seed、步数、LoRA 和 GEMM 设置。
 先用 `--compile none` 比较输出，再用 `--compile default` 分别预热，两次都记录

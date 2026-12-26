@@ -84,9 +84,9 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         else:
             pipe = load_k2t_pipeline(model_id)
             logger.info("K2T 主干 | BF16 GEMM")
-        # 文本在 PAD 之后还有有效后缀，主干还会追加图像 token。
-        # 不能丢弃 mask，或用只按有效长度截取前缀的 Flash 实现。
+        # 文本融合始终使用完整 mask。compact-gqa 仅在预计算完成后替换主干。
         pipe.transformer.set_attention_backend("native")
+        logger.info("K2T 主干注意力 | %s", self._k2t.attention)
         pipe.vae.disable_slicing()
         # 与 ZIT 同为 512 像素、25% 重叠。分片开关仍由每次运行决定。
         pipe.vae.tile_sample_min_height = pipe.vae.tile_sample_min_width = 512
@@ -107,6 +107,10 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
 
         start = time.perf_counter()
         dit = self.pipe.transformer
+        compact = self._k2t.attention == "compact-gqa"
+        if compact:
+            from models.k2t_attention import compact_attention, compact_prompt
+
         fusion, projection = dit.text_fusion, dit.txt_in
         # 单独调用子模块会绕过 DiT 的编译入口，改变 BF16 中间结果的舍入。
         # 两个模块显式传入，只缓存编译入口，每次派发都按当前 LoRA 强度计算。
@@ -126,18 +130,20 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             for i, (key, (embeds, mask)) in enumerate(prompts):
                 x = project(fusion, projection, embeds.to(device), mask.to(device))
                 projected = x.unsqueeze(2).to(device="cpu", copy=True)
-                prompts[i] = key, (projected, mask)
+                pair = compact_prompt(projected, mask) if compact else (projected, mask)
+                prompts[i] = key, pair
                 del x, embeds
         logger.info(
             "文本融合预计算完成 | %d 条 | 耗时 %.2fs", len(prompts), time.perf_counter() - start
         )
 
-        # 继续使用上游的时间步、联合掩码、RoPE 和采样器。图只接收当前提示词的张量。
+        # 由上游按实际文本长度生成位置和图像网格。图只接收当前提示词的张量。
         # 手动卸载时这两组权重留在 CPU，待主干迁回后再恢复，供下次更改 LoRA 强度。
         try:
             dit.set_submodule("text_fusion", _ProjectedText())
             dit.set_submodule("txt_in", torch.nn.Identity())
-            yield
+            with compact_attention(dit) if compact else nullcontext():
+                yield
         finally:
             dit.set_submodule("text_fusion", fusion)
             dit.set_submodule("txt_in", projection)

@@ -12,9 +12,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
+from diffusers.models.transformers.transformer_krea2 import Krea2Attention
 from safetensors.torch import save_file
 
 from models import pack_k2t
+from models.k2t_attention import _CompactGQA, compact_prompt
 from models.k2t_fp8 import enable_fp8_gemm
 from tests.engine import (
     CompiledLoraScales,
@@ -27,6 +29,38 @@ from tests.engine import (
     set_lora_weights,
 )
 from tests.tiny_models import tiny_k2t
+
+
+class CompactTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_grouped_heads(self) -> None:
+        layer = Krea2Attention(32, 4, 2).eval()
+        x = torch.randn(1, 12, 32)
+        mask = torch.ones(1, 1, 1, 12, dtype=torch.bool)
+        expected = layer(x, mask)
+        with (
+            patch("models.k2t_attention.sdpa_kernel", return_value=nullcontext()) as backend,
+            patch.object(
+                torch.nn.functional, "scaled_dot_product_attention",
+                wraps=torch.nn.functional.scaled_dot_product_attention,
+            ) as sdpa,
+        ):
+            actual = _CompactGQA()(layer, x, mask)
+        backend.assert_called_once_with(torch.nn.attention.SDPBackend.FLASH_ATTENTION)
+        self.assertEqual([arg.shape[1] for arg in sdpa.call_args.args], [4, 2, 2])
+        torch.testing.assert_close(actual, expected)
+        with self.assertRaises(ValueError):
+            _CompactGQA()(layer, x, mask.expand(1, 1, 12, 12))
+
+    def test_compact_rows(self) -> None:
+        x = torch.arange(6).view(1, 6, 1, 1)
+        mask = torch.tensor([[True, True, False, False, True, True]])
+        rows, valid = compact_prompt(x, mask)
+        self.assertEqual(rows.flatten().tolist(), [0, 1, 4, 5])
+        self.assertTrue(valid.all())
+        for bad in (mask.float(), mask[:, :-1], mask.expand(2, 6), mask & False):
+            with self.assertRaises(ValueError):
+                compact_prompt(x, bad)
 
 
 class K2TTextTests(unittest.TestCase):
@@ -66,6 +100,44 @@ class K2TTextTests(unittest.TestCase):
                     self.assertFalse(features.requires_grad)
                     self.assertEqual(features.device.type, "cpu")
             return [z for _, _, z in self.engine._run_sampling(cfg, prompts, True)]
+
+    @unittest.skipUnless(hasattr(torch.nn.functional, "scaled_mm"), "需要 F.scaled_mm")
+    def test_compact_sampling_and_interrupt(self) -> None:
+        cfg = replace(
+            self.cfg, fp8_gemm=True, k2t=replace(self.cfg.k2t, attention="compact-gqa"), steps=2
+        )
+        with patch("models.k2t_fp8.check_fp8_gemm"):
+            self.engine.init_pipeline(
+                str(self.scaled), OffloadStrategy.ASYM, CompileMode.NONE,
+                fp8_gemm=True, precompute_text=True, k2t=cfg.k2t,
+            )
+        dit = self.engine.pipe.transformer
+        attn = dit.transformer_blocks[0].attn
+        original = (attn.get_processor(), dit.text_fusion, dit.txt_in)
+        prompts = self.prompts.copy()
+        prompts[1] = "b", (prompts[1][1][0], torch.ones(1, 6, dtype=torch.bool))
+        with self.assertRaises(KeyboardInterrupt), self.engine._prepare_sampling(cfg, prompts):
+            self.assertIsNot(attn.get_processor(), original[0])
+            self.assertEqual([p[0].shape[1] for _, p in prompts], [4, 6])
+            for _, (_, mask) in prompts:
+                self.assertTrue(mask.all())
+            with (
+                patch("models.k2t_attention.sdpa_kernel", return_value=nullcontext()) as backend,
+                patch.object(
+                    torch.nn.functional, "scaled_dot_product_attention",
+                    wraps=torch.nn.functional.scaled_dot_product_attention,
+                ) as sdpa,
+            ):
+                result = self.engine._run_sampling(cfg, prompts, True)
+            self.assertEqual(len(result), 2)
+            self.assertEqual(backend.call_count, 6)
+            for call in sdpa.call_args_list:
+                self.assertTrue(call.kwargs["enable_gqa"])
+                self.assertIsNone(call.kwargs.get("attn_mask"))
+            raise KeyboardInterrupt
+        self.assertEqual((attn.get_processor(), dit.text_fusion, dit.txt_in), original)
+        with self.assertRaisesRegex(ValueError, "compact-gqa"):
+            self.engine.dispatch_pipeline(replace(cfg, precompute_text=False))
 
     def test_repeat_and_mask(self) -> None:
         self.cfg.count, self.cfg.seeds = 2, [42, 43]

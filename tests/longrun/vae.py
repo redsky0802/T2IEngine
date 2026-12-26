@@ -57,6 +57,7 @@ class MeasuredK2T(K2TPipeline):
             cfg.loras,
             fp8_gemm=cfg.fp8_gemm,
             precompute_text=cfg.precompute_text,
+            k2t=cfg.k2t,
         )
 
     def _decode_batch(self, batch: list[LatentItem], cfg: PipelineConfig) -> list[Image.Image]:

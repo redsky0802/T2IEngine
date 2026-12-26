@@ -19,9 +19,11 @@ import torch
 
 from base import BasePipeline
 from config import (
+    DEFAULT_K2T_KERNELS,
     DEFAULT_VAE_OPTIONS,
     CompileMode,
     FP8GemmError,
+    K2TKernels,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
@@ -92,6 +94,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         super().__init__()
         self._pipe: PipeT | None = None
         self._fp8_gemm = False
+        self._k2t = DEFAULT_K2T_KERNELS
         self._checked_precompute_text: bool | None = None
         self._vram: VramBudget | None = None
         self._checked_decode: tuple[int, int, bool] | None = None
@@ -151,11 +154,14 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         *,
         fp8_gemm: bool = False,
         precompute_text: bool = False,
+        k2t: K2TKernels = DEFAULT_K2T_KERNELS,
     ) -> None:
         self.close()
         if fp8_gemm and self.model_type != ModelType.K2T:
             raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
+        k2t.validate(fp8_gemm, precompute_text, strategy)
         self._fp8_gemm = fp8_gemm
+        self._k2t = k2t
         self.strategy = strategy
         self.compile_mode = compile_mode
         start = time.time()
@@ -266,6 +272,9 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
     ) -> None:
         if cfg.fp8_gemm != self._fp8_gemm:
             raise FP8GemmError("fp8_gemm 已变化，请重新初始化管线")
+        if cfg.k2t != self._k2t:
+            raise FP8GemmError("K2T 内核选项已变化，请重新初始化管线")
+        cfg.k2t.validate(cfg.fp8_gemm, cfg.precompute_text, self.strategy)
         if not isinstance(cfg.prompts, dict) or not cfg.prompts:
             raise ValueError("prompts 参数必须为非空字典")
         # 只有手动卸载会改变权重驻留。此时上一轮的组件均已迁回 CPU。

@@ -12,6 +12,7 @@ from base import BasePipeline
 from config import (
     CompileMode,
     FP8GemmError,
+    K2TKernels,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
@@ -65,6 +66,7 @@ class PipelineKey:
     compile_mode: CompileMode
     loras: tuple[tuple[str, str | None], ...]
     fp8_gemm: bool
+    k2t: K2TKernels
 
 
 class PipelineSession:
@@ -90,7 +92,7 @@ class PipelineSession:
         # 先验证归档校验值。强度可单独切换，文件、内容或顺序变化才重建管线。
         loras = verify_loras(cfg.loras)
         key = PipelineKey(
-            cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras), cfg.fp8_gemm
+            cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras), cfg.fp8_gemm, cfg.k2t
         )
         if self._pipe is None or self._key != key:
             # 在新实例的显存预检前释放旧权重。加载失败时不能命中旧缓存。
@@ -104,6 +106,7 @@ class PipelineSession:
                     loras,
                     fp8_gemm=cfg.fp8_gemm,
                     precompute_text=cfg.precompute_text,
+                    k2t=cfg.k2t,
                 )
             except BaseException:
                 self.close()

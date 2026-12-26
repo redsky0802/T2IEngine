@@ -4,13 +4,13 @@ model_type = "k2t"
 model_id = "~/ai/k2t-scaled-v2"
 # model_id = "~/ai/k2t-model"
 
-# 每次运行按提示词预计算文本融合，预热和各个 seed 共用。MODULE / SEQ 仍逐步融合。
-# 省略此项时沿用逐步融合，便于复现实验。
+[model.k2t]
+# 原版用 bf16。scaled-v2 可改为 fp8，需要支持 F.scaled_mm 的设备。
+gemm = "bf16"
+# 每次运行按提示词预计算文本融合，预热和各个 seed 共用。
 precompute_text = true
-
-# 仅限 K2T scaled v2。开启后主干使用动态 E4M3 激活和原始 FP8 权重，
-# 需要支持 F.scaled_mm 的 PyTorch 和设备。同 seed 的画面可能变化。
-fp8_gemm = false
+# compact-gqa 需要 fp8、文本预计算和 Flash GQA。同 seed 的画面可能变化。
+attention = "native"
 
 # 仅支持本地 DiT LoRA（含 TextFusion），按配置顺序叠加，不合并到 FP8 权重。
 # 同一语法也适用于 diffusion_model.txtfusion.projector.diff（[1, 12] 直接增量）。
