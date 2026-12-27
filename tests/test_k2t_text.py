@@ -103,14 +103,31 @@ class K2TTextTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(torch.nn.functional, "scaled_mm"), "需要 F.scaled_mm")
     def test_compact_sampling_and_interrupt(self) -> None:
-        cfg = replace(
-            self.cfg, fp8_gemm=True, k2t=replace(self.cfg.k2t, attention="compact-gqa"), steps=2
-        )
         with patch("models.k2t_fp8.check_fp8_gemm"):
+            self._check_compact_sampling(fp8_gemm=True)
+
+    def test_bf16_compact_sampling_and_interrupt(self) -> None:
+        with self.assertRaisesRegex(ValueError, "compact-gqa.*scaled-v2"):
             self.engine.init_pipeline(
-                str(self.scaled), OffloadStrategy.ASYM, CompileMode.NONE,
-                fp8_gemm=True, precompute_text=True, k2t=cfg.k2t,
+                str(self.base), OffloadStrategy.ASYM, CompileMode.NONE,
+                precompute_text=True, k2t=replace(self.cfg.k2t, attention="compact-gqa"),
             )
+        with (
+            patch("models.k2t_fp8.check_fp8_gemm") as check,
+            patch("models.k2t_fp8.enable_fp8_gemm") as enable,
+        ):
+            self._check_compact_sampling(fp8_gemm=False)
+        check.assert_not_called()
+        enable.assert_not_called()
+
+    def _check_compact_sampling(self, *, fp8_gemm: bool) -> None:
+        cfg = replace(
+            self.cfg, fp8_gemm=fp8_gemm, k2t=replace(self.cfg.k2t, attention="compact-gqa"), steps=2
+        )
+        self.engine.init_pipeline(
+            str(self.scaled), OffloadStrategy.ASYM, CompileMode.NONE,
+            fp8_gemm=cfg.fp8_gemm, precompute_text=cfg.precompute_text, k2t=cfg.k2t,
+        )
         dit = self.engine.pipe.transformer
         attn = dit.transformer_blocks[0].attn
         original = (attn.get_processor(), dit.text_fusion, dit.txt_in)

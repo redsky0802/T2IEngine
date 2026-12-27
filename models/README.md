@@ -65,10 +65,19 @@ K2T 默认采样 8 步，关闭 CFG，使用保留布尔掩码的原生 SDPA。�
 
 ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批解码。`--no-vae-parallel` 可切换为逐张解码。`--vae-tiling` 使用 VAE 自带的分片参数。
 
-### scaled-v2 FP8 与紧凑注意力
+### scaled-v2 的 GEMM 与紧凑注意力
 
 在 `[model]` 保留 `model_type` 和 `model_id`，将 K2T 选项放到子表。
-下例显式开启两项加速，完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
+使用 scaled-v2 目录时，在 [k2t.toml](../k2t.toml) 中只改 `attention` 就能用 BF16 测试紧凑注意力。
+
+```toml
+[model.k2t]
+gemm = "bf16"
+precompute_text = true
+attention = "compact-gqa"
+```
+
+使用 FP8 GEMM 时还可以独立开启下投影行距特化，完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
 
 ```toml
 [model.k2t]
@@ -82,19 +91,21 @@ down_layout = "aw64"
 
 旧配置和历史归档中的 `model.fp8_gemm`、`model.precompute_text` 仍可读取，不能与新子表混用。
 新归档统一写子表。省略时使用 BF16、逐步文本融合和 `native` 注意力。
-原版只支持 BF16。scaled-v2 的 `gemm = "fp8"` 使用 E4M3 激活和权重，输出 BF16。
+原版只支持 BF16 和 `native` 注意力。scaled-v2 的 `gemm = "fp8"` 使用 E4M3 激活和权重，输出 BF16。
 
-默认的 `native` 保留全部文本行。可选的 `compact-gqa` 要求 scaled-v2 FP8、文本预计算和
-`asym`、`text` 或 `none`。完整文本先经过带掩码的融合与投影，再在 CPU 按布尔掩码
-依次保留有效行，包括 PAD 后面的后缀。图像位置仍由 Diffusers 按网格生成。
+默认的 `native` 保留全部文本行。scaled-v2 的两种 GEMM 都可使用 `compact-gqa`，
+需要 `precompute_text = true`，卸载策略可选 `asym`、`text` 或 `none`。
+完整文本先经过带掩码的融合与投影，再在 CPU 按布尔掩码依次保留有效行，
+包括 PAD 后面的后缀。图像位置仍由 Diffusers 按网格生成。
 每条提示词单独采样，主干不展开 KV 头，限定使用无掩码的 Flash GQA。
 设备不支持时请显式改回 `native`。此路径不处理区域掩码或含不同长度的混合批次。
 
-删除 PAD 会改变参与张量级 FP8 峰值归约的行，注意力内核的舍入也可能改变。
+两种 GEMM 下，序列长度和注意力内核的变化都可能影响舍入。
+使用 FP8 GEMM 时，删除 PAD 还会改变参与激活量化峰值归约的行。
 同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
 
-`[model.k2t.fp8]` 仅在 `gemm = "fp8"` 时可用。`down_layout` 默认 `native`，
-可独立改为 [aw64 行距特化](K2T-AW64.md)。它只调整主干的 `ff.down`，
+`[model.k2t.fp8]` 仅在 `gemm = "fp8"` 时可用，切回 BF16 时需删除整个子表。
+`down_layout` 默认 `native`，可独立改为 [aw64 行距特化](K2T-AW64.md)。它只调整主干的 `ff.down`，
 无需重新制作模型。ASYM 复用首次装配的权重。`seq` 会逐参数替换权重，
 不能保留行距，请使用 `native` 布局。仅切换注意力或布局也会重新初始化管线。
 

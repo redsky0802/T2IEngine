@@ -159,6 +159,8 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         self.close()
         if fp8_gemm and self.model_type != ModelType.K2T:
             raise FP8GemmError("fp8_gemm 仅支持 K2T scaled 模型")
+        if k2t != DEFAULT_K2T_KERNELS and self.model_type != ModelType.K2T:
+            raise FP8GemmError(f"{self.model_type} 不支持 K2T 内核选项")
         k2t.validate(fp8_gemm, precompute_text, strategy)
         self._fp8_gemm = fp8_gemm
         self._k2t = k2t

@@ -500,6 +500,27 @@ class PipelineTests(PipelineCase):
         saved = tomllib.loads(path.read_text(encoding="utf-8"))
         self.assertTrue(PipelineConfig.from_toml_dict(saved).fp8_gemm)
 
+    def test_bf16_compact_gqa_config(self) -> None:
+        options = {"gemm": "bf16", "attention": "compact-gqa", "precompute_text": True}
+        model = {"model_type": "k2t", "k2t": options}
+        cfg = PipelineConfig.from_toml_dict({"model": model})
+        self.assertFalse(cfg.fp8_gemm)
+        self.assertEqual(cfg.k2t.down_layout, "native")
+        saved = cfg.to_toml_dict()
+        self.assertEqual(saved["model"]["k2t"], options)
+        self.assertEqual(PipelineConfig.from_toml_dict(saved), cfg)
+        for invalid in ({"precompute_text": False}, {"fp8": {}}, {"fp8": {"down_layout": "aw64"}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                PipelineConfig.from_toml_dict({"model": {**model, "k2t": {**options, **invalid}}})
+
+        args = ("unused", OffloadStrategy.ASYM, CompileMode.NONE)
+        with self.assertRaisesRegex(ValueError, "K2T"):
+            ZitPipeline().init_pipeline(*args, precompute_text=True, k2t=cfg.k2t)
+        with self.assertRaisesRegex(ValueError, "aw64"):
+            K2TPipeline().init_pipeline(
+                *args, precompute_text=True, k2t=replace(cfg.k2t, down_layout="aw64")
+            )
+
     def test_compact_gqa_config_and_session(self) -> None:
         options = {"gemm": "fp8", "attention": "compact-gqa", "precompute_text": True}
         model = {"model_type": "k2t", "k2t": options}
@@ -508,7 +529,6 @@ class PipelineTests(PipelineCase):
         for invalid in (
             {"model_type": "zit", "k2t": options},
             {**model, "fp8_gemm": True},
-            {**model, "k2t": {**options, "gemm": "bf16"}},
             {**model, "k2t": {**options, "precompute_text": False}},
             {**model, "k2t": {**options, "attention": "compact"}},
             {**model, "k2t": {**options, "gemm": "fp16"}},
@@ -516,12 +536,13 @@ class PipelineTests(PipelineCase):
         ):
             with self.subTest(model=invalid), self.assertRaises(ValueError):
                 PipelineConfig.from_toml_dict({"model": invalid})
-        for strategy in (OffloadStrategy.SEQ, OffloadStrategy.MODULE):
-            with self.assertRaisesRegex(ValueError, "compact-gqa"):
-                K2TPipeline().init_pipeline(
-                    "unused", strategy, CompileMode.NONE,
-                    fp8_gemm=True, precompute_text=True, k2t=cfg.k2t,
-                )
+        for fp8 in (False, True):
+            for strategy in (OffloadStrategy.SEQ, OffloadStrategy.MODULE):
+                with self.assertRaisesRegex(ValueError, "compact-gqa"):
+                    K2TPipeline().init_pipeline(
+                        "unused", strategy, CompileMode.NONE,
+                        fp8_gemm=fp8, precompute_text=True, k2t=cfg.k2t,
+                    )
         first, second = MagicMock(), MagicMock()
         session = PipelineSession()
         self.addCleanup(session.close)

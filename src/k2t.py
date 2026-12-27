@@ -63,12 +63,17 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         super()._release_pipeline(pipe)
 
     def _load_pipeline(self, model_id: str) -> Krea2Pipeline:
-        if self._fp8_gemm:
+        # 两项特化都要求 scaled-v2。紧凑注意力本身不需要 FP8 GEMM。
+        if self._fp8_gemm or self._k2t.attention == "compact-gqa":
             try:
                 pipe = load_k2t_pipeline(model_id, scaled_only=True)
             except ValueError as exc:
-                raise FP8GemmError(f"FP8 GEMM 需要 K2T scaled-v2 目录，{exc}") from exc
+                feature = "FP8 GEMM" if self._fp8_gemm else "compact-gqa"
+                raise FP8GemmError(f"{feature} 需要 K2T scaled-v2 目录，{exc}") from exc
+        else:
+            pipe = load_k2t_pipeline(model_id)
 
+        if self._fp8_gemm:
             from models.k2t_fp8 import check_fp8_gemm, enable_fp8_gemm
 
             aw64 = self._k2t.down_layout == "aw64"
@@ -87,7 +92,6 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
                 self._k2t.down_layout,
             )
         else:
-            pipe = load_k2t_pipeline(model_id)
             logger.info("K2T 主干 | BF16 GEMM")
         # 文本融合始终使用完整 mask。compact-gqa 仅在预计算完成后替换主干。
         pipe.transformer.set_attention_backend("native")

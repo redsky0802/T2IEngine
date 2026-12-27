@@ -27,7 +27,7 @@ class ModelType(StrEnum):
 
 
 class FP8GemmError(ValueError):
-    """所选模型、运行库或设备无法使用 FP8 GEMM。"""
+    """K2T 内核选项不兼容，保留原异常名供调用方捕获。"""
 
 
 class OffloadStrategy(StrEnum):
@@ -61,8 +61,8 @@ class K2TKernels:
         if self.attention not in ("native", "compact-gqa"):
             raise FP8GemmError("model.k2t.attention 仅支持 native 或 compact-gqa")
         if self.attention == "compact-gqa":
-            if not fp8_gemm or not precompute_text:
-                raise FP8GemmError("compact-gqa 需要 scaled-v2、gemm = 'fp8' 和 precompute_text = true")
+            if not precompute_text:
+                raise FP8GemmError("compact-gqa 需要 precompute_text = true")
             if strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
                 raise FP8GemmError("compact-gqa 需要文本预计算，请使用 asym、text 或 none")
         if self.down_layout not in ("native", "aw64"):
