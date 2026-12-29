@@ -13,6 +13,11 @@ precompute_text = true
 # 原版仅支持 native。切换注意力后，同 seed 的画面可能变化。
 attention = "native"
 
+# scaled-v2 可选下投影行距。只启用与 gemm 同名的子表，省略时使用 native。
+# a32 仅给 BF16 的 ff.down 激活每行多留 32 字节，权重不变。
+# [model.k2t.bf16]
+# down_layout = "a32"
+
 # 仅在 gemm = "fp8" 时可启用。完整加速配置见 k2t-fp8.toml。
 # [model.k2t.fp8]
 # down_layout = "aw64"

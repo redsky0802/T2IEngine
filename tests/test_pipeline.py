@@ -509,7 +509,13 @@ class PipelineTests(PipelineCase):
         saved = cfg.to_toml_dict()
         self.assertEqual(saved["model"]["k2t"], options)
         self.assertEqual(PipelineConfig.from_toml_dict(saved), cfg)
-        for invalid in ({"precompute_text": False}, {"fp8": {}}, {"fp8": {"down_layout": "aw64"}}):
+        invalid_options: tuple[dict[str, object], ...] = (
+            {"precompute_text": False},
+            {"fp8": {}},
+            {"fp8": {"down_layout": "aw64"}},
+            {"bf16": {"down_layout": "aw64"}},
+        )
+        for invalid in invalid_options:
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 PipelineConfig.from_toml_dict({"model": {**model, "k2t": {**options, **invalid}}})
 

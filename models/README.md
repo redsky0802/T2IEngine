@@ -68,16 +68,20 @@ ASYM 先缓存潜变量，卸载 DiT 后用 Qwen Image VAE 按显存预算成批
 ### scaled-v2 的 GEMM 与紧凑注意力
 
 在 `[model]` 保留 `model_type` 和 `model_id`，将 K2T 选项放到子表。
-使用 scaled-v2 目录时，在 [k2t.toml](../k2t.toml) 中只改 `attention` 就能用 BF16 测试紧凑注意力。
+使用 scaled-v2 目录时，可在 [k2t.toml](../k2t.toml) 中分别选择注意力和主干 `ff.down` 的行距。
+下面的 BF16 示例同时启用紧凑注意力和激活行距特化。
 
 ```toml
 [model.k2t]
 gemm = "bf16"
 precompute_text = true
 attention = "compact-gqa"
+
+[model.k2t.bf16]
+down_layout = "a32"
 ```
 
-使用 FP8 GEMM 时还可以独立开启下投影行距特化，完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
+切换到 FP8 GEMM 时，换用同名子表。完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
 
 ```toml
 [model.k2t]
@@ -104,10 +108,20 @@ down_layout = "aw64"
 使用 FP8 GEMM 时，删除 PAD 还会改变参与激活量化峰值归约的行。
 同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
 
-`[model.k2t.fp8]` 仅在 `gemm = "fp8"` 时可用，切回 BF16 时需删除整个子表。
-`down_layout` 默认 `native`，可独立改为 [aw64 行距特化](K2T-AW64.md)。它只调整主干的 `ff.down`，
-无需重新制作模型。ASYM 复用首次装配的权重。`seq` 会逐参数替换权重，
-不能保留行距，请使用 `native` 布局。仅切换注意力或布局也会重新初始化管线。
+### scaled-v2 的下投影行距
+
+`down_layout` 默认 `native`。只保留与 `gemm` 同名的子表，切换精度时删除另一张子表，即使它为空。
+两种特化都只调整主干的 `ff.down`，可以搭配任一种注意力，无需重新制作模型。
+切换注意力或布局会重新初始化管线。
+
+- **BF16 的 `a32`** 只给激活每行多留 16 个 BF16 元素（32 字节），把 32 KiB 的行距错开到 32800 字节。
+  GEMM 仍只读取 16384 列。权重沿用原来的逐层解码，ASYM 往返无需打包权重。
+- **FP8 的 [`aw64`](K2T-AW64.md)** 给激活和权重每行各多留 64 字节。ASYM 复用首次装配的权重。
+  `seq` 会逐参数替换权重，无法保留行距，使用 FP8 和 `seq` 时请选 `native` 布局。
+
+在 RX 9070 XT、PyTorch 2.15 和 ROCm 10.2 上，BF16 探针交叉测试了两种注意力和
+768×1024、1024×1024 两种分辨率。预热后每组测 6 对 8 步采样，`a32` 的配对耗时降幅中位数为
+1.02% 至 1.33%。每对的最终 latent 逐位一致。更换设备或编译配置后建议重新对照。
 
 ### 显存预检
 

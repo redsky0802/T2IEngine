@@ -63,12 +63,15 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         super()._release_pipeline(pipe)
 
     def _load_pipeline(self, model_id: str) -> Krea2Pipeline:
-        # 两项特化都要求 scaled-v2。紧凑注意力本身不需要 FP8 GEMM。
-        if self._fp8_gemm or self._k2t.attention == "compact-gqa":
+        # BF16 的 a32 和紧凑注意力可独立使用，两者都需要 scaled-v2。
+        a32 = self._k2t.down_layout == "a32"
+        feature = "a32" if a32 else self._k2t.attention
+        if self._fp8_gemm:
+            feature = "FP8 GEMM"
+        if feature != "native":
             try:
                 pipe = load_k2t_pipeline(model_id, scaled_only=True)
             except ValueError as exc:
-                feature = "FP8 GEMM" if self._fp8_gemm else "compact-gqa"
                 raise FP8GemmError(f"{feature} 需要 K2T scaled-v2 目录，{exc}") from exc
         else:
             pipe = load_k2t_pipeline(model_id)
@@ -91,6 +94,14 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
                 count,
                 self._k2t.down_layout,
             )
+        elif a32:
+            from models.k2t_bf16 import enable_bf16_a32
+
+            try:
+                count = enable_bf16_a32(pipe.transformer)
+            except ValueError as exc:
+                raise FP8GemmError(f"BF16 a32 初始化失败，{exc}") from exc
+            logger.info("K2T 主干 | BF16 GEMM | %d 层 ff.down a32", count)
         else:
             logger.info("K2T 主干 | BF16 GEMM")
         # 文本融合始终使用完整 mask。compact-gqa 仅在预计算完成后替换主干。

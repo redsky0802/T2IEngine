@@ -65,18 +65,19 @@ class K2TKernels:
                 raise FP8GemmError("compact-gqa 需要 precompute_text = true")
             if strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
                 raise FP8GemmError("compact-gqa 需要文本预计算，请使用 asym、text 或 none")
-        if self.down_layout not in ("native", "aw64"):
-            raise FP8GemmError("model.k2t.fp8.down_layout 仅支持 native 或 aw64")
-        if self.down_layout == "aw64":
-            if not fp8_gemm:
-                raise FP8GemmError("aw64 需要 scaled-v2 和 gemm = 'fp8'")
-            if strategy == OffloadStrategy.SEQ:
-                # Accelerate 逐参数替换会绕过模块迁移，丢失权重行距。
-                raise FP8GemmError("seq 不保留 aw64 行距，请改用 native 布局或其他卸载策略")
+        gemm, layout = ("fp8", "aw64") if fp8_gemm else ("bf16", "a32")
+        if self.down_layout not in ("native", layout):
+            raise FP8GemmError(
+                f"model.k2t.{gemm}.down_layout 仅支持 native 或 {layout}，收到 {self.down_layout!r}"
+            )
+        if self.down_layout == "aw64" and strategy == OffloadStrategy.SEQ:
+            # Accelerate 逐参数替换会丢失 aw64 的权重行距。a32 只调整临时激活。
+            raise FP8GemmError("seq 不保留 aw64 行距，请改用 native 布局或其他卸载策略")
 
 
 def _parse_k2t(model: dict[str, Any], model_type: ModelType) -> tuple[bool, bool, K2TKernels]:
-    if model_type == ModelType.K2T and model.keys() & {"gemm", "attention", "down_layout", "fp8"}:
+    misplaced = {"gemm", "attention", "down_layout", "bf16", "fp8"}
+    if model_type == ModelType.K2T and model.keys() & misplaced:
         raise ValueError("请将 K2T 内核选项放在 [model.k2t] 子表中")
     if "k2t" in model:
         if model_type != ModelType.K2T:
@@ -84,18 +85,19 @@ def _parse_k2t(model: dict[str, Any], model_type: ModelType) -> tuple[bool, bool
         if "fp8_gemm" in model or "precompute_text" in model:
             raise ValueError("[model.k2t] 不能与旧版 model.fp8_gemm 或 model.precompute_text 混用")
         table = model["k2t"]
-        fields = {"gemm", "precompute_text", "attention", "fp8"}
+        fields = {"gemm", "precompute_text", "attention", "bf16", "fp8"}
         if not isinstance(table, dict) or table.keys() - fields:
             raise ValueError("请检查 [model.k2t] 的字段")
         gemm = table.get("gemm", "bf16")
         if gemm not in ("bf16", "fp8"):
             raise FP8GemmError("model.k2t.gemm 仅支持 bf16 或 fp8")
         fp8 = gemm == "fp8"
-        if "fp8" in table and not fp8:
-            raise FP8GemmError("[model.k2t.fp8] 需要 gemm = 'fp8'")
-        options = table.get("fp8", {})
+        other = "bf16" if fp8 else "fp8"
+        if other in table:
+            raise FP8GemmError(f"[model.k2t.{other}] 需要 gemm = '{other}'")
+        options = table.get(gemm, {})
         if not isinstance(options, dict) or options.keys() - {"down_layout"}:
-            raise ValueError("[model.k2t.fp8] 仅支持 down_layout")
+            raise ValueError(f"[model.k2t.{gemm}] 仅支持 down_layout")
         kernels = K2TKernels(
             attention=table.get("attention", "native"),
             down_layout=options.get("down_layout", "native"),
@@ -247,13 +249,15 @@ class PipelineConfig:
             "prompts": self.prompts,
         }
         if self.model_type == ModelType.K2T:
+            gemm = "fp8" if self.fp8_gemm else "bf16"
             data["model"]["k2t"] = {
-                "gemm": "fp8" if self.fp8_gemm else "bf16",
+                "gemm": gemm,
                 "precompute_text": self.precompute_text,
                 "attention": self.k2t.attention,
             }
-            if self.fp8_gemm:
-                data["model"]["k2t"]["fp8"] = {"down_layout": self.k2t.down_layout}
+            # 保持原有 BF16 默认归档不变，按需写入行距特化。
+            if self.fp8_gemm or self.k2t.down_layout != "native":
+                data["model"]["k2t"][gemm] = {"down_layout": self.k2t.down_layout}
         if self.loras:
             data["loras"] = [spec.to_dict() for spec in self.loras]
         return data
