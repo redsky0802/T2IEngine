@@ -223,7 +223,15 @@ class K2TTextTests(unittest.TestCase):
                         pass
                 if mode == CompileMode.NONE:
                     text.assert_not_called()
+                    trunk.assert_not_called()
+                elif mode == CompileMode.DEFAULT:
+                    trunk.assert_called_once_with(mode="default", fullgraph=False, dynamic=False)
+                    text.assert_called_once()
+                    self.assertEqual(
+                        text.call_args.kwargs, {"mode": "default", "fullgraph": False, "dynamic": True}
+                    )
                 else:
+                    trunk.assert_called_once_with(mode="reduce-overhead", fullgraph=False)
                     text.assert_called_once()
                     self.assertEqual(text.call_args.kwargs, trunk.call_args.kwargs)
                 self.engine.close()

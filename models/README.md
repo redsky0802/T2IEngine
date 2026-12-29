@@ -108,6 +108,21 @@ down_layout = "aw64"
 使用 FP8 GEMM 时，删除 PAD 还会改变参与激活量化峰值归约的行。
 同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
 
+### 默认编译的形状策略
+
+`--compile default` 根据文本序列是否保留填充位置选择主干的形状策略，无需额外配置。
+
+| 主干 | `dynamic` | 原因 |
+| --- | --- | --- |
+| K2T `native`（原版和 scaled-v2） | `False` | 保留全部文本位置，掩码标记有效位置，文本张量长度固定 |
+| K2T `compact-gqa` | `True` | 压紧后同一分辨率的序列长度也会随提示词变化 |
+| ZIT | `True` | 文本长度可变 |
+
+K2T `native` 适合反复使用少数分辨率。首次遇到新的图像序列长度时可能重新编译，
+回到已预热的形状时可复用原图。静态编译不保证采样更快。GEMM 精度和
+`ff.down` 行距不影响形状策略。独立的文本融合预计算仍用动态形状。
+`--compile none` 关闭编译，`extreme` 沿用 `reduce-overhead`，由 PyTorch 决定形状策略。
+
 ### scaled-v2 的下投影行距
 
 `down_layout` 默认 `native`。只保留与 `gemm` 同名的子表，切换精度时删除另一张子表，即使它为空。

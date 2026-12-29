@@ -242,6 +242,24 @@ class PipelineTests(PipelineCase):
                     self.assertEqual(pipe.method_calls, [setup[strategy], *compilation[mode]])
                     engine.close()
 
+    def test_k2t_default_compile_shapes(self) -> None:
+        engine = K2TPipeline()
+        self.addCleanup(engine.close)
+        for fp8, layout in ((False, "a32"), (True, "aw64")):
+            for attention in ("native", "compact-gqa"):
+                kernels = replace(self.cfg.k2t, attention=attention, down_layout=layout)
+                with (
+                    self.subTest(fp8=fp8, attention=attention),
+                    patch.object(engine, "_load_pipeline") as load,
+                ):
+                    engine.init_pipeline(
+                        "local", OffloadStrategy.ASYM, CompileMode.DEFAULT,
+                        fp8_gemm=fp8, precompute_text=True, k2t=kernels,
+                    )
+                    load.return_value.transformer.compile.assert_called_once_with(
+                        mode="default", fullgraph=False, dynamic=attention == "compact-gqa"
+                    )
+
     def test_compile_failure_removes_offload_hooks(self) -> None:
         for strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
             with self.subTest(strategy=strategy):
