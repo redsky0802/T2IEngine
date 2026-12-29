@@ -1,5 +1,6 @@
 """scaled-v2 BF16 下投影的配置、物理行距和真实微型采样。"""
 
+import os
 import tomllib
 import unittest
 from contextlib import nullcontext
@@ -79,6 +80,33 @@ class A32Tests(unittest.TestCase):
                 self.assertTrue(torch.equal(a.view_as(x), x))
             self.assertTrue(torch.equal(result, expected))
             self.assertTrue(torch.equal(compiled(x), expected))
+
+    @unittest.skipUnless(os.getenv("T2I_TEST_INDUCTOR") == "1", "需显式启用 CPU Inductor")
+    @torch.no_grad()
+    def test_static_residual_stride(self) -> None:
+        from torch._inductor import config
+        from torch._inductor.select_algorithm import extern_kernels
+
+        # 保留真实 K，缩小行数和输出维度。直接返回 Down 会漏掉残差图中的自动填充。
+        k = 16384
+        layer = torch.nn.Linear(k, 128, bias=False).requires_grad_(False).to(FP8)
+        down = _A32Down(layer, torch.tensor(0.125))
+
+        def block(gate: torch.Tensor, up: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+            return residual + down(F.silu(gate) * up)
+
+        gate = torch.randn(1, 64, k, dtype=BF16)
+        args = (gate, torch.randn_like(gate), torch.randn(1, 64, 128, dtype=BF16))
+        with config.patch(disable_padding_cpu=False, comprehensive_padding=True):
+            run = torch.compile(block, backend="inductor", dynamic=False, fullgraph=True)
+            run(*args)
+            # 仅在预热后观察编译图实际传给 GEMM 的二维视图。
+            with patch.object(extern_kernels, "mm", wraps=extern_kernels.mm) as mm:
+                run(*args)
+                mm.assert_called_once()
+                a, wt = mm.call_args.args[:2]
+                self.assertEqual((a.shape, a.stride()), ((64, k), (16400, 1)))
+                self.assertEqual((wt.shape, wt.stride()), ((k, 128), (1, k)))
 
     @torch.no_grad()
     def test_sampling_with_lora(self) -> None:

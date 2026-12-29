@@ -12,11 +12,12 @@ _EXTRA = 16  # 16 个 BF16 元素，即每行 32 B。
 class _A32Down(ScaledLinear):
     def forward(self, input: Tensor) -> Tensor:
         # 2 的幂次行距可能导致访存集中，背景见 K2T-AW64.md。
-        # gfx1201 上将激活行距从 32768 B 错开到 32800 B。只把原有 K 列交给
-        # 二维 GEMM，避免再次连续化。W 每次解码为紧凑 BF16，无需装配或迁移特例。
+        # gfx1201 上将激活行距从 32768 B 错开到 32800 B。W 仍解码为紧凑 BF16。
         k = input.shape[-1]
         padded = F.pad(input, (0, _EXTRA))
-        a = padded.view(-1, k + _EXTRA)[:, :k]
+        # 带残差的静态图中，Inductor 2.15 的 comprehensive_padding 会把 view 加切片
+        # 的行距从 16400 对齐到 16448。先分配行尾，再显式指定步幅，GEMM 只读前 K 列。
+        a = padded.as_strided((input.numel() // k, k), (k + _EXTRA, 1))
         return super().forward(a).view(*input.shape[:-1], self.out_features)
 
 

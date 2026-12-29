@@ -28,6 +28,15 @@ CPU Inductor 编译微型 scaled v2 模型，需要本地 C++ 工具链。它对
 T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
 ```
 
+### a32 静态图行距
+
+可选的 CPU Inductor 测试需要本地 C++ 工具链。用真实的 K=16384 编译带残差的
+下投影，在测试内部启用自动填充，检查传给 GEMM 的激活和权重行距。
+
+```bash
+T2I_TEST_INDUCTOR=1 python3 -B -m unittest tests.test_k2t_a32 -v
+```
+
 ### aw64 实卡往返
 
 在支持 FP8 GEMM 的设备上可额外检查真实尺寸的单层 Down。此项不加载模型。
