@@ -202,6 +202,17 @@ class K2TTextTests(unittest.TestCase):
                 (self.root / "False-42-a.png").read_bytes(),
             )
 
+    def test_compact_compiles_only_transformer_blocks(self) -> None:
+        kernels = replace(self.cfg.k2t, attention="compact-gqa")
+        with patch.object(torch.nn.Module, "compile", autospec=True) as compile_module:
+            self.engine.init_pipeline(
+                str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
+                precompute_text=True, k2t=kernels,
+            )
+        blocks = list(self.engine.pipe.transformer.transformer_blocks)
+        self.assertTrue(blocks)
+        self.assertEqual([c.args[0] for c in compile_module.call_args_list], blocks)
+
     def test_text_compile_lifetime(self) -> None:
         for mode in CompileMode:
             with (

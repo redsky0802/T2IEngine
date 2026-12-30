@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from config import FP8GemmError, ModelType, OffloadStrategy, PipelineConfig
+from config import CompileMode, FP8GemmError, ModelType, OffloadStrategy, PipelineConfig
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline, _resident
 from vram import VaeEstimate
@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from diffusers.pipelines.krea2.pipeline_krea2 import Krea2Pipeline
     from diffusers.pipelines.krea2.pipeline_output import Krea2PipelineOutput
     from PIL import Image
+
+    from pipeline import _CompileOptions
 
 Prompt = tuple[torch.Tensor, torch.Tensor]
 TextProjector = Callable[
@@ -112,6 +114,22 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         pipe.vae.tile_sample_min_height = pipe.vae.tile_sample_min_width = 512
         pipe.vae.tile_sample_stride_height = pipe.vae.tile_sample_stride_width = 384
         return pipe
+
+    @property
+    def _block_compile(self) -> bool:
+        return self.compile_mode == CompileMode.DEFAULT and self._k2t.attention == "compact-gqa"
+
+    def _compile_transformer(self, options: _CompileOptions) -> None:
+        if self._block_compile:
+            # 序列长度随有效文本变化。只编译重复块，保留各层参数和模块身份。
+            self.pipe.transformer.compile_repeated_blocks(**options)
+            logger.info("K2T 编译 | 动态重复块 | %d 层", len(self.pipe.transformer.transformer_blocks))
+            return
+
+        if self.compile_mode == CompileMode.DEFAULT:
+            # native 保留全部文本位置，有效长度由 mask 表示。
+            options["dynamic"] = False
+        super()._compile_transformer(options)
 
     def _encode_prompt(self, text: str) -> Prompt:
         embeds, mask = self.pipe.encode_prompt(prompt=text)

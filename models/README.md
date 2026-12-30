@@ -110,20 +110,29 @@ ROCm 10.2 实测命中 Flash。其他环境可能选择 MATH，长序列请留�
 使用 FP8 GEMM 时，删除 PAD 还会改变参与激活量化峰值归约的行。
 同一 seed 下 latent 和画面可能不同，复现历史结果请保留原来的 GEMM 和注意力设置。
 
-### 默认编译的形状策略
+### 默认编译的范围和形状
 
-`--compile default` 根据文本序列是否保留填充位置选择主干的形状策略，无需额外配置。
+`--compile default` 根据模型和注意力选择编译范围与形状策略，无需额外配置。
 
-| 主干 | `dynamic` | 原因 |
-| --- | --- | --- |
-| K2T `native`（原版和 scaled-v2） | `False` | 保留全部文本位置，掩码标记有效位置，文本张量长度固定 |
-| K2T `compact-gqa` | `True` | 压紧后同一分辨率的序列长度也会随提示词变化 |
-| ZIT | `True` | 文本长度可变 |
+| 主干 | 编译范围 | `dynamic` | 原因 |
+| --- | --- | --- | --- |
+| K2T `native`（原版和 scaled-v2） | 完整主干 | `False` | 保留全部文本位置，输入长度固定 |
+| K2T `compact-gqa` | 重复块 | `True` | 同一分辨率的序列长度也随有效文本变化 |
+| ZIT | 完整主干 | `True` | 文本长度可变 |
+
+`compact-gqa` 使用 Diffusers 的 `compile_repeated_blocks` 原位编译各层
+`Krea2TransformerBlock`。结构相同的层可复用编译结果，权重仍各自独立。
+分块指编译范围，与 VAE 分片无关。切换编译范围可能改变舍入和最终 latent。
+
+P0.3 在 RX 9070 XT 上以 768×1024 起步，首个单步减去预热后单步中位数，
+BF16 a32 的冷启动额外开销从 36.36 s 降至 3.21 s，FP8 aw64 从 60.76 s 降至
+4.94 s。两个分辨率的热八步配对耗时中位数分别增加 0.08%～0.28% 和
+1.13%～1.35%。这组编译范围对照不含文本投影、权重搬运和 VAE。
 
 K2T `native` 适合反复使用少数分辨率。首次遇到新的图像序列长度时可能重新编译，
 回到已预热的形状时可复用原图。静态编译不保证采样更快。GEMM 精度和
 `ff.down` 行距不影响形状策略。独立的文本融合预计算仍用动态形状。
-`--compile none` 关闭编译，`extreme` 沿用 `reduce-overhead`，由 PyTorch 决定形状策略。
+`--compile none` 关闭编译，`extreme` 仍对完整主干使用 `reduce-overhead`，由 PyTorch 决定形状策略。
 
 ### scaled-v2 的下投影行距
 

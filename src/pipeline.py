@@ -186,10 +186,10 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             raise
         logger.info("管线初始化完毕 | 总耗时 %.2fs", time.time() - start)
 
-    def _compile_options(self, *, dynamic: bool = True) -> _CompileOptions | None:
-        """主干和独立子图共用编译档位，default 可分别指定形状策略。"""
+    def _compile_options(self) -> _CompileOptions | None:
+        """主干和独立子图共用编译档位，每次返回独立选项。"""
         if self.compile_mode == CompileMode.DEFAULT:
-            return {"mode": "default", "fullgraph": False, "dynamic": dynamic}
+            return {"mode": "default", "fullgraph": False, "dynamic": True}
         if self.compile_mode == CompileMode.EXTREME:
             return {"mode": "reduce-overhead", "fullgraph": False}
         return None
@@ -238,17 +238,17 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             pipe.to("cpu")
         logger.debug("显存调度策略配置完成 | 耗时 %.2fs", time.time() - start)
 
-        # K2T native 保留全部文本位置，有效长度由 mask 表示，不改变主干输入形状。
-        # compact-gqa 和 ZIT 的主干序列长度还随提示词变化，继续用动态形状。
-        fixed_text_length = self.model_type == ModelType.K2T and self._k2t.attention == "native"
-        options = self._compile_options(dynamic=not fixed_text_length)
+        options = self._compile_options()
         if options is None:
             return
 
         # 原位编译保留模块身份，避免 Accelerate 在包装器和原模块上重复挂钩。
         start = time.time()
-        pipe.transformer.compile(**options)
+        self._compile_transformer(options)
         logger.debug("编译器挂载完成 | 耗时 %.2fs", time.time() - start)
+
+    def _compile_transformer(self, options: _CompileOptions) -> None:
+        self.pipe.transformer.compile(**options)
 
     def _release_pipeline(self, pipe: PipeT) -> None:
         """卸除钩子。子类可在此之后解除模型特有的引用。"""

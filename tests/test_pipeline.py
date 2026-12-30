@@ -256,9 +256,33 @@ class PipelineTests(PipelineCase):
                         "local", OffloadStrategy.ASYM, CompileMode.DEFAULT,
                         fp8_gemm=fp8, precompute_text=True, k2t=kernels,
                     )
-                    load.return_value.transformer.compile.assert_called_once_with(
-                        mode="default", fullgraph=False, dynamic=attention == "compact-gqa"
-                    )
+                    dit = load.return_value.transformer
+                    if attention == "compact-gqa":
+                        dit.compile.assert_not_called()
+                        dit.compile_repeated_blocks.assert_called_once_with(
+                            mode="default", fullgraph=False, dynamic=True
+                        )
+                    else:
+                        dit.compile_repeated_blocks.assert_not_called()
+                        dit.compile.assert_called_once_with(
+                            mode="default", fullgraph=False, dynamic=False
+                        )
+
+    def test_compact_nondefault_compile_modes(self) -> None:
+        engine = K2TPipeline()
+        self.addCleanup(engine.close)
+        kernels = replace(self.cfg.k2t, attention="compact-gqa")
+        for mode in (CompileMode.NONE, CompileMode.EXTREME):
+            with self.subTest(mode=mode), patch.object(engine, "_load_pipeline") as load:
+                engine.init_pipeline(
+                    "local", OffloadStrategy.ASYM, mode, precompute_text=True, k2t=kernels
+                )
+                dit = load.return_value.transformer
+                dit.compile_repeated_blocks.assert_not_called()
+                if mode == CompileMode.NONE:
+                    dit.compile.assert_not_called()
+                else:
+                    dit.compile.assert_called_once_with(mode="reduce-overhead", fullgraph=False)
 
     def test_compile_failure_removes_offload_hooks(self) -> None:
         for strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
