@@ -21,6 +21,7 @@ from models.k2t_fp8 import enable_fp8_gemm
 from tests.engine import (
     CompiledLoraScales,
     CompileMode,
+    CompileScope,
     K2TPipeline,
     LoraSpec,
     ModelType,
@@ -214,13 +215,18 @@ class K2TTextTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in compile_module.call_args_list], blocks)
 
     @torch.no_grad()
-    def test_compact_block_text_math(self) -> None:
+    def test_compact_text_math(self) -> None:
+        for scope in (CompileScope.FULL, CompileScope.BLOCK):
+            with self.subTest(scope=scope):
+                self._check_compact_text_math(scope)
+
+    def _check_compact_text_math(self, scope: CompileScope) -> None:
         kernels = replace(self.cfg.k2t, attention="compact-gqa")
         cfg = replace(self.cfg, k2t=kernels)
         with patch.object(torch.nn.Module, "compile"):
             self.engine.init_pipeline(
                 str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
-                precompute_text=True, k2t=kernels,
+                precompute_text=True, k2t=kernels, compile_scope=scope,
             )
         dit = self.engine.pipe.transformer
         fusion, projection = dit.text_fusion, dit.txt_in
@@ -323,31 +329,47 @@ class K2TTextTests(unittest.TestCase):
         self.assertTrue(all(ref() is None for ref in refs))
 
     @unittest.skipUnless(os.getenv("T2I_TEST_INDUCTOR") == "1", "需显式启用 CPU Inductor")
-    def test_inductor_compact_blocks(self) -> None:
-        cfg = replace(
-            self.cfg, k2t=replace(self.cfg.k2t, attention="compact-gqa"), steps=2, seeds=[42]
-        )
-        self.engine.init_pipeline(
-            str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
-            precompute_text=True, k2t=cfg.k2t,
-        )
-        self.engine.pipe.set_progress_bar_config(disable=True)
+    def test_inductor_compile_scopes(self) -> None:
         prompts = self.prompts.copy()
         prompts[1] = "b", (prompts[1][1][0], torch.ones(1, 6, dtype=torch.bool))
-
-        def sample() -> list[torch.Tensor]:
-            batch = prompts.copy()
-            with self.engine._prepare_sampling(cfg, batch):
-                self.assertEqual([m.shape[1] for _, (_, m) in batch], [4, 6])
-                return [z for _, _, z in self.engine._run_sampling(cfg, batch, True)]
-
-        with torch._dynamo.config.patch(specialize_float=True):
-            first, second = sample(), sample()
-        self.assertIsNone(self.engine._compiled_text)
-        self.assertEqual(len(first), 2)
-        for a, b in zip(first, second, strict=True):
-            self.assertTrue(torch.isfinite(a).all())
-            self.assertTrue(torch.equal(a, b))
+        compact_text = None
+        for attention, scope in (
+            ("native", CompileScope.BLOCK),
+            ("compact-gqa", CompileScope.BLOCK),
+            ("compact-gqa", CompileScope.FULL),
+        ):
+            with self.subTest(attention=attention, scope=scope):
+                cfg = replace(
+                    self.cfg, k2t=replace(self.cfg.k2t, attention=attention), steps=2, seeds=[42]
+                )
+                self.engine.init_pipeline(
+                    str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
+                    precompute_text=True, k2t=cfg.k2t, compile_scope=scope,
+                )
+                self.engine.pipe.set_progress_bar_config(disable=True)
+                results = []
+                for _ in range(2):
+                    batch = prompts.copy()
+                    with (
+                        torch._dynamo.config.patch(specialize_float=True),
+                        self.engine._prepare_sampling(cfg, batch),
+                    ):
+                        lengths = [m.shape[1] for _, (_, m) in batch]
+                        if attention == "native":
+                            self.assertEqual(lengths, [6, 6])
+                            self.assertIsNotNone(self.engine._compiled_text)
+                        else:
+                            self.assertEqual(lengths, [4, 6])
+                            self.assertIsNone(self.engine._compiled_text)
+                            text = batch[0][1][0]
+                            if compact_text is not None:
+                                self.assertTrue(torch.equal(text, compact_text))
+                            compact_text = text
+                        results.append([z for _, _, z in self.engine._run_sampling(cfg, batch, True)])
+                self.assertEqual(len(results[0]), 2)
+                for a, b in zip(*results, strict=True):
+                    self.assertTrue(torch.isfinite(a).all())
+                    self.assertTrue(torch.equal(a, b))
 
     def test_projector_update(self) -> None:
         from torch._dynamo.testing import CompileCounter

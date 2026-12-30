@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PIL import Image
 
@@ -11,11 +12,15 @@ import zit  # noqa: F401  # 触发 ZitPipeline 子类注册
 from base import BasePipeline
 from config import (
     CompileMode,
+    CompileScope,
     FP8GemmError,
     K2TKernels,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
+    RuntimeConfigError,
+    RuntimeOptions,
+    RuntimeOverrides,
     VaeDecodeOptions,
     init_config,
     load_config,
@@ -31,28 +36,24 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 
 def display_runtime_status(
-    is_interactive: bool,
-    cfg_name: str,
-    model_type: ModelType,
-    strategy: OffloadStrategy,
-    compile_mode: CompileMode,
-    vae_options: VaeDecodeOptions,
+    name: str | None,
+    cfg: PipelineConfig | None,
+    runtime: RuntimeOptions,
+    *,
+    interactive: bool = True,
 ) -> None:
-    """展示系统当前运行模式与基础环境配置"""
     print("=" * 55)
-    mode_str = (
-        "交互式终端 (Ctrl-D/'q'/'quit'/'exit' 退出, 生成中按 Ctrl+C 中断)"
-        if is_interactive
-        else "CLI 批处理"
-    )
-    print(f" 运行模式 : {mode_str}")
-    print(f" 配置文件 : {cfg_name if cfg_name else '未指定'}")
-    print(f" 模型类型 : {model_type.upper()}")
-    print(f" 卸载策略 : {strategy.upper()}")
-    print(f" 编译档位 : {compile_mode.upper()}")
-    print(f" VAE 分片 : {'开启' if vae_options.tiling else '关闭'}")
-    if strategy == OffloadStrategy.ASYM:
-        print(f" VAE 批量 : {'自动' if vae_options.parallel else '单张'}")
+    print(f" 运行模式 : {'交互式终端' if interactive else 'CLI 批处理'}")
+    print(f" 配置文件 : {name or '未选择'}")
+    if cfg is not None:
+        print(f" 模型类型 : {cfg.model_type.upper()}")
+    print(f" 卸载策略 : {runtime.offload.upper()}")
+    print(f" 编译档位 : {runtime.mode.upper()}")
+    if runtime.mode != CompileMode.NONE:
+        print(f" 编译范围 : {runtime.scope.upper()}")
+    print(f" VAE 分片 : {'开启' if runtime.vae.tiling else '关闭'}")
+    if runtime.offload == OffloadStrategy.ASYM:
+        print(f" VAE 批量 : {'自动' if runtime.vae.parallel else '单张'}")
     print("=" * 55 + "\n")
 
 
@@ -64,6 +65,7 @@ class PipelineKey:
     model_id: str
     strategy: OffloadStrategy
     compile_mode: CompileMode
+    compile_scope: CompileScope
     loras: tuple[tuple[str, str | None], ...]
     fp8_gemm: bool
     k2t: K2TKernels
@@ -85,14 +87,22 @@ class PipelineSession:
     def run(
         self,
         cfg: PipelineConfig,
-        strategy: OffloadStrategy,
-        compile_mode: CompileMode,
-        vae_options: VaeDecodeOptions,
+        strategy: OffloadStrategy | None = None,
+        compile_mode: CompileMode | None = None,
+        vae_options: VaeDecodeOptions | None = None,
+        *,
+        compile_scope: CompileScope | None = None,
     ) -> None:
-        # 先验证归档校验值。强度可单独切换，文件、内容或顺序变化才重建管线。
+        # 保留 Python 调用方的显式参数，省略时采用任务设置。
+        runtime = RuntimeOverrides(strategy, compile_mode, compile_scope).apply(cfg.runtime)
+        if vae_options is not None:
+            runtime = replace(runtime, vae=vae_options)
+        runtime = runtime.resolved(cfg.model_type, cfg.k2t)
+        cfg.k2t.validate(cfg.fp8_gemm, cfg.precompute_text, runtime.offload)
         loras = verify_loras(cfg.loras)
         key = PipelineKey(
-            cfg.model_type, cfg.model_id, strategy, compile_mode, lora_key(loras), cfg.fp8_gemm, cfg.k2t
+            cfg.model_type, os.path.expanduser(cfg.model_id), runtime.offload, runtime.mode,
+            runtime.scope, lora_key(loras), cfg.fp8_gemm, cfg.k2t,
         )
         if self._pipe is None or self._key != key:
             # 在新实例的显存预检前释放旧权重。加载失败时不能命中旧缓存。
@@ -101,9 +111,10 @@ class PipelineSession:
             try:
                 self._pipe.init_pipeline(
                     cfg.model_id,
-                    strategy,
-                    compile_mode,
+                    runtime.offload,
+                    runtime.mode,
                     loras,
+                    compile_scope=runtime.scope,
                     fp8_gemm=cfg.fp8_gemm,
                     precompute_text=cfg.precompute_text,
                     k2t=cfg.k2t,
@@ -115,87 +126,97 @@ class PipelineSession:
         else:
             logger.info("复用当前管线实例")
         try:
-            self._pipe.dispatch_pipeline(cfg, vae_options)
+            self._pipe.dispatch_pipeline(cfg, runtime.vae)
         except LoraError:
             self.close()
             raise
 
 
-def main() -> None:
-    # 顶层入口注入通用业务标识 "T2I"，完成系统 Handler 挂载
-    setup_pipeline_logger("T2I")
+def _job(cfg: PipelineConfig, overrides: RuntimeOverrides) -> PipelineConfig:
+    """对当前任务应用覆盖，保留源配置，供 reset 和下一次派发使用。"""
+    runtime = overrides.apply(cfg.runtime).resolved(cfg.model_type, cfg.k2t)
+    cfg.k2t.validate(cfg.fp8_gemm, cfg.precompute_text, runtime.offload)
+    return replace(cfg, runtime=runtime)
 
-    # 锁定 glibc allocator
-    lock_glibc_allocator()
 
-    # 预加载 Pillow 核心插件，杜绝后台多线程并发保存时的插件导入竞争
-    Image.preinit()
-
-    init_ok, is_interactive, strategy, compile_mode, vae_options, cfg_name, cfg = init_config()
-    if not init_ok or cfg is None:
-        sys.exit(1)
-
-    session = PipelineSession()
-    display_runtime_status(
-        is_interactive, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
-    )
-    try:
-        if not is_interactive:
-            if not cfg.prepare_outdir():
-                sys.exit(1)
-            session.run(cfg, strategy, compile_mode, vae_options)
-            logger.info("批处理任务完成，系统安全退出")
-            return
-
-        while True:
-            try:
-                print("-" * 55)
-                print(
-                    f"输入指令 ['r': 运行 '{cfg_name}', 'i': 参数, 'e': 环境, 或直接输入新的配置路径]:"
-                )
-                choice = input().strip()
-                command = choice.lower()
-                if not choice:
-                    continue
-                if command in ("q", "quit", "exit"):
-                    logger.info("收到退出指令，系统安全退出")
-                    return
-                if command == "e":
-                    strategy, compile_mode, vae_options = prompt_runtime_env(
-                        cfg, strategy, compile_mode, vae_options
-                    )
-                    display_runtime_status(
-                        True, cfg_name, cfg.model_type, strategy, compile_mode, vae_options
-                    )
-                    continue
-                if command == "i":
-                    if not cfg.prompt_generation_params():
-                        continue
-                else:
-                    if command != "r":
-                        cfg_name = choice
-                    loaded_cfg, loaded_ok = load_config(cfg_name)
-                    if not loaded_ok:
-                        continue
-                    cfg = loaded_cfg
-
-                if cfg.prepare_outdir():
-                    session.run(cfg, strategy, compile_mode, vae_options)
-            except EOFError:
-                print()
-                logger.info("收到 EOF 信号，系统安全退出")
+def _interactive(session: PipelineSession, overrides: RuntimeOverrides) -> None:
+    cfg: PipelineConfig | None = None
+    name: str | None = None
+    display_runtime_status(name, cfg, overrides.apply(RuntimeOptions()))
+    while True:
+        try:
+            print("-" * 55)
+            run = f"r 重新读取并运行 {name}，i 手动生成，" if cfg is not None else ""
+            choice = input(f"输入配置路径，{run}e 环境，reset 清除运行参数覆盖，q 退出\n> ").strip()
+            command = choice.lower()
+            if not choice:
+                continue
+            if command in ("q", "quit", "exit"):
                 return
-            except (LoraError, FP8GemmError, VramPreflightError) as exc:
-                logger.error("%s", exc)
+            if command in ("e", "reset"):
+                overrides = (
+                    RuntimeOverrides() if command == "reset" else prompt_runtime_env(cfg, overrides)
+                )
+                display_runtime_status(
+                    name, cfg, overrides.apply(cfg.runtime if cfg else RuntimeOptions())
+                )
                 continue
-            except KeyboardInterrupt:
-                print()
-                logger.warning("捕捉到中断信号，当前任务已终止")
+            if command in ("i", "r") and cfg is None:
+                print("请先输入配置文件路径。")
+                continue
+
+            if command == "i":
+                assert cfg is not None
+                if not cfg.prompt_generation_params():
+                    continue
+                job = _job(cfg, overrides)
             else:
-                continue
-            # 退出 except 后，中断回溯不再持有模型及生成中的张量。
-            session.close()
-    except (MemoryError, LoraError, FP8GemmError) as exc:
+                path = name if command == "r" else choice
+                assert path is not None
+                candidate, ok = load_config(path)
+                if not ok:
+                    continue
+                job = _job(candidate, overrides)
+                # 无效路径和不兼容的覆盖不能替换上一个可用的配置。
+                name, cfg = path, candidate
+            display_runtime_status(name, job, job.runtime)
+            if job.prepare_outdir():
+                session.run(job)
+        except EOFError:
+            print()
+            return
+        except (LoraError, FP8GemmError, RuntimeConfigError, VramPreflightError) as exc:
+            logger.error("%s", exc)
+            continue
+        except KeyboardInterrupt:
+            print()
+            logger.warning("捕捉到中断信号，当前任务已终止")
+        else:
+            continue
+        # 离开 except 后释放中断回溯中的模型和张量。
+        session.close()
+
+
+def main() -> None:
+    setup_pipeline_logger("T2I")
+    lock_glibc_allocator()
+    Image.preinit()
+    name, overrides = init_config()
+    session = PipelineSession()
+    try:
+        if name is None:
+            _interactive(session, overrides)
+            return
+        cfg, ok = load_config(name)
+        if not ok:
+            sys.exit(1)
+        job = _job(cfg, overrides)
+        display_runtime_status(name, job, job.runtime, interactive=False)
+        if not job.prepare_outdir():
+            sys.exit(1)
+        session.run(job)
+        logger.info("批处理任务完成，系统安全退出")
+    except (MemoryError, LoraError, FP8GemmError, RuntimeConfigError, VramPreflightError) as exc:
         logger.error("%s", exc)
         sys.exit(1)
     finally:

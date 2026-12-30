@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from config import CompileMode, FP8GemmError, ModelType, OffloadStrategy, PipelineConfig
+from config import (
+    CompileMode,
+    CompileScope,
+    FP8GemmError,
+    ModelType,
+    OffloadStrategy,
+    PipelineConfig,
+)
 from k2t_weights import load_k2t_pipeline
 from pipeline import DiffusersPipeline, _resident
 from vram import VaeEstimate
@@ -70,6 +77,8 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         feature = "a32" if a32 else self._k2t.attention
         if self._fp8_gemm:
             feature = "FP8 GEMM"
+        if feature == "native" and self.compile_scope == CompileScope.BLOCK:
+            feature = "scope = 'block'"
         if feature != "native":
             try:
                 pipe = load_k2t_pipeline(model_id, scaled_only=True)
@@ -116,36 +125,34 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         return pipe
 
     @property
-    def _block_compile(self) -> bool:
+    def _compact_default(self) -> bool:
         return self.compile_mode == CompileMode.DEFAULT and self._k2t.attention == "compact-gqa"
 
     def _compile_transformer(self, options: _CompileOptions) -> None:
-        if self._block_compile:
+        dit = self.pipe.transformer
+        if self.compile_scope == CompileScope.BLOCK:
+            compile_dit = dit.compile_repeated_blocks
+            logger.info("K2T 编译 | 重复块 | %d 层", len(dit.transformer_blocks))
+        else:
+            compile_dit = dit.compile
+
+        # 范围只改变编译入口。native 文本定长，compact 保留动态形状和相同的数值策略。
+        if self._compact_default:
             from torch._inductor import list_options
 
-            dit = self.pipe.transformer
-            # 限制归约候选并关闭追加 RBlock，减少重建时的测速差异。保留逐点调优。
-            # 绑定到各块，覆盖惰性编译和重编译，避免影响文本、VAE 和其他管线。
             reduction = {
                 "test_configs.force_filter_reduction_configs": True,
                 "dynamic_scale_rblock": False,
             }
             missing = reduction.keys() - set(list_options())
-            if missing:
-                logger.warning("Inductor 缺少 %s，沿用默认归约策略", sorted(missing))
-                dit.compile_repeated_blocks(**options)
-            else:
-                # torch.compile 的 options 和 mode 互斥。这个分支只用于 default。
-                dit.compile_repeated_blocks(
-                    fullgraph=options["fullgraph"], dynamic=True, options=reduction
-                )
-            logger.info("K2T 编译 | 动态重复块 | %d 层", len(dit.transformer_blocks))
-            return
-
-        if self.compile_mode == CompileMode.DEFAULT:
-            # native 保留全部文本位置，有效长度由 mask 表示。
+            if not missing:
+                # options 与 mode 互斥。绑定在主干入口，覆盖惰性编译和重编译。
+                compile_dit(fullgraph=options["fullgraph"], dynamic=True, options=reduction)
+                return
+            logger.warning("Inductor 缺少 %s，沿用默认归约策略", sorted(missing))
+        elif self.compile_mode == CompileMode.DEFAULT:
             options["dynamic"] = False
-        super()._compile_transformer(options)
+        compile_dit(**options)
 
     def _encode_prompt(self, text: str) -> Prompt:
         embeds, mask = self.pipe.encode_prompt(prompt=text)
@@ -166,7 +173,7 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             from models.k2t_attention import compact_attention, compact_prompt
 
         fusion, projection = dit.text_fusion, dit.txt_in
-        if self._block_compile:
+        if self._compact_default:
             from models.k2t_attention import text_math
 
             # 每次派发按当前 LoRA 强度计算一次。完整投影完成后才剔除 PAD。

@@ -81,7 +81,7 @@ attention = "compact-gqa"
 down_layout = "a32"
 ```
 
-切换到 FP8 GEMM 时，换用同名子表。完整配置见 [k2t-fp8.toml](../k2t-fp8.toml)。
+切换到 FP8 GEMM 时，换用同名子表。[k2t.toml](../k2t.toml) 中对应的 FP8 段落默认注释。
 
 ```toml
 [model.k2t]
@@ -112,7 +112,7 @@ ROCm 10.2 实测命中 Flash。其他环境可能选择 MATH，长序列请留�
 
 ### 默认编译的范围和形状
 
-`--compile default` 根据模型和注意力选择编译范围与形状策略，无需额外配置。
+`[runtime.compile]` 的 `mode = "default"` 和 `scope = "auto"` 沿用以下策略。
 
 | 主干 | 编译范围 | `dynamic` | 原因 |
 | --- | --- | --- | --- |
@@ -120,11 +120,15 @@ ROCm 10.2 实测命中 Flash。其他环境可能选择 MATH，长序列请留�
 | K2T `compact-gqa` | 重复块 | `True` | 同一分辨率的序列长度也随有效文本变化 |
 | ZIT | 完整主干 | `True` | 文本长度可变 |
 
-`compact-gqa` 使用 Diffusers 的 `compile_repeated_blocks` 原位编译各层
+scaled-v2 在 `default` 档位可用 `--compile-scope full` 或 `--compile-scope block`
+覆盖编译范围。native 分块保持静态，compact 完整主干保持动态。原版和 ZIT 只支持
+完整主干。详见[运行参数与归档](../docs/configuration.md)。
+
+`block` 使用 Diffusers 的 `compile_repeated_blocks` 原位编译各层
 `Krea2TransformerBlock`。结构相同的层可复用编译结果，权重仍各自独立。
 分块指编译范围，与 VAE 分片无关。切换编译范围可能改变舍入和最终 latent。
 
-P0.3 在 RX 9070 XT 上以 768×1024 起步，首个单步减去预热后单步中位数，
+P0.3 的 `compact-gqa` 对照在 RX 9070 XT 上以 768×1024 起步，首个单步减去预热后单步中位数，
 BF16 a32 的冷启动额外开销从 36.36 s 降至 3.21 s，FP8 aw64 从 60.76 s 降至
 4.94 s。两个分辨率的热八步配对耗时中位数分别增加 0.08%～0.28% 和
 1.13%～1.35%。这组编译范围对照不含文本投影、权重搬运和 VAE。
@@ -134,7 +138,7 @@ K2T `native` 适合反复使用少数分辨率。首次遇到新的图像序列�
 `ff.down` 行距不影响形状策略。`--compile none` 关闭编译，`extreme` 仍对完整主干
 使用 `reduce-overhead`，由 PyTorch 决定形状策略。
 
-只有 `compact-gqa` 的 `default` 重复块向 Inductor 传入以下两项编译选项。
+`compact-gqa` 的 `default` 档位在 `full` 和 `block` 下都向主干传入以下两项 Inductor 选项。
 
 - `test_configs.force_filter_reduction_configs=True` 限制归约候选。
 - `dynamic_scale_rblock=False` 禁止动态追加归约分块候选，输入序列仍可变长。
@@ -200,7 +204,7 @@ TEXT 解码时主干仍在显卡上，ASYM 已卸载主干。NONE 计入全部�
 原始布尔 mask 和 RoPE 位置。融合结果缓存在 CPU，仅本次预热和全部 seed 共用。
 每次派发重新计算，切换开关时可复用管线。
 
-`compact-gqa` 配合 `--compile default` 时，`text_fusion` 和 `txt_in` 在预计算阶段
+`compact-gqa` 配合 `--compile default` 时，无论 `full` 或 `block`，`text_fusion` 和 `txt_in` 在预计算阶段
 直接执行。仅 TextFusion 的两次 layerwise 和两次 refiner 注意力将 Q、K、V 转为
 FP32 并使用 MATH，输出在门控前转回原精度。线性层保留 BF16。layerwise 沿编码层
 计算，refiner 沿完整文本计算并保留布尔 mask。文本处理器在采样前恢复，

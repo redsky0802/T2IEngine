@@ -55,7 +55,7 @@ class LoraTests(unittest.TestCase):
         )
         for raw in cases:
             with self.subTest(raw=raw), self.assertRaises(LoraError):
-                PipelineConfig.from_toml_dict({"loras": raw})
+                PipelineConfig.from_toml_dict({"model": {"model_type": "zit"}, "loras": raw})
         with self.assertRaises(LoraError):
             verify_loras((LoraSpec(str(self.a)), LoraSpec(str(self.a))))
         with self.assertRaises(LoraError):
@@ -64,6 +64,7 @@ class LoraTests(unittest.TestCase):
     def test_reuse_and_replay(self) -> None:
         path = self.root / "input.toml"
         path.write_text(
+            '[model]\nmodel_type = "zit"\nmodel_id = "local"\n'
             '[[loras]]\npath = "a.safetensors"\nweight = 0\n[[loras]]\npath = "~/b.safetensors"\n',
             encoding="utf-8",
         )

@@ -24,7 +24,6 @@ from tests.engine import (
     PipelineConfig,
     PipelineSession,
     VaeDecodeOptions,
-    load_config,
     load_loras,
     pipeline,
     set_lora_weights,
@@ -35,8 +34,15 @@ from tests.tiny_models import tiny_k2t
 
 class AW64Tests(unittest.TestCase):
     def test_config_and_session(self) -> None:
-        cfg, loaded = load_config(str(Path(__file__).resolve().parents[1] / "k2t-fp8.toml"))
-        self.assertTrue(loaded)
+        cfg = PipelineConfig.from_toml_dict({
+            "model": {
+                "model_type": "k2t",
+                "k2t": {
+                    "gemm": "fp8", "attention": "compact-gqa", "precompute_text": True,
+                    "fp8": {"down_layout": "aw64"},
+                },
+            }
+        })
         self.assertTrue(cfg.fp8_gemm)
         self.assertEqual((cfg.k2t.attention, cfg.k2t.down_layout), ("compact-gqa", "aw64"))
         self.assertEqual(PipelineConfig.from_toml_dict(cfg.to_toml_dict()), cfg)

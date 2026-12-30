@@ -5,8 +5,8 @@ from typing import Any, ClassVar
 
 from config import (
     DEFAULT_K2T_KERNELS,
-    DEFAULT_VAE_OPTIONS,
     CompileMode,
+    CompileScope,
     K2TKernels,
     ModelType,
     OffloadStrategy,
@@ -40,6 +40,7 @@ class BasePipeline(ABC):
     def __init__(self) -> None:
         self.strategy = OffloadStrategy.ASYM
         self.compile_mode = CompileMode.NONE
+        self.compile_scope = CompileScope.AUTO
 
     @abstractmethod
     def init_pipeline(
@@ -49,6 +50,7 @@ class BasePipeline(ABC):
         compile_mode: CompileMode,
         loras: tuple[LoraSpec, ...] = (),
         *,
+        compile_scope: CompileScope = CompileScope.AUTO,
         fp8_gemm: bool = False,
         precompute_text: bool = False,
         k2t: K2TKernels = DEFAULT_K2T_KERNELS,
@@ -58,7 +60,7 @@ class BasePipeline(ABC):
 
     @abstractmethod
     def dispatch_pipeline(
-        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions | None = None
     ) -> None:
         """根据当前配置与卸载策略分发推理任务"""
         raise NotImplementedError

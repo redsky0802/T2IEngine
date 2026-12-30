@@ -11,6 +11,7 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 | 文件 | 覆盖范围 |
 | --- | --- |
 | `test_env.sh` | 两个 Bash 入口、临时 HOME、SDK 发现、缓存预览、隔离、清理与路径检查 |
+| `test_runtime.py` | 合并后的样例、未选模型时的交互、命令行覆盖、编译范围、复用和中断归档 |
 | `test_models.py`、`test_k2t.py`、`test_k2t_fp8.py` | 权重打包、回读、采样、FP8 和编译引用释放 |
 | `test_k2t_text.py` | 文本预计算、掩码与有效后缀、scaled-v2 BF16 和 FP8 的紧凑采样与 无掩码 GQA 参数、热身和多种子复用、LoRA 强度切换与中断恢复 |
 | `test_k2t_a32.py` | BF16 行距配置与归档、激活与权重步幅、动态图捕获、两种注意力下的 LoRA 采样 |
@@ -23,12 +24,13 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 ### K2T 文本预计算的编译对照
 
 默认单测检查编译范围、归约选项及缺失时的警告、按需编译和 LoRA 调权后的图复用。
-`compact-gqa` 的默认分块路径还会与独立的 FP32 MATH 文本投影对照，核对两类
+`compact-gqa` 的两种编译范围还会与独立的 FP32 MATH 文本投影对照，核对两类
 注意力的输入精度、掩码、有效行及中断时的处理器恢复。
 
 可选测试使用 CPU Inductor 编译微型 scaled-v2 模型，需要本地 C++ 工具链。
 `native` 反复切换预计算开关，逐位比较最终 BF16 潜变量，检查关闭管线后能否释放参数。
-`compact-gqa` 以两种有效文本长度重复派发，检查两次采样结果是否有限且相同。
+另测 native 静态分块、compact 动态分块和动态完整主干。使用两种有效文本长度，
+检查同一路径重复派发时潜变量是否有限且相同，并逐位比较两种 compact 路径的文本投影。
 
 ```bash
 T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
@@ -52,23 +54,27 @@ T2I_TEST_INDUCTOR=1 python3 -B -m unittest tests.test_k2t_a32 -v
 T2I_TEST_AW64=1 python3 -B -m unittest tests.test_k2t_aw64 -v
 ```
 
-整模检查使用仓库的 `k2t-fp8.toml`。在同一管线中连续运行多个 VAE 用例，
+整模检查先把 [k2t.toml](../k2t.toml) 复制为 `conf/aw64.toml`，按
+[样例迁移说明](../docs/configuration.md) 启用 FP8、compact-gqa 和 aw64。
+在同一管线中连续运行多个 VAE 用例，
 可以覆盖采样、卸载、解码和再次驻留。下方的分批验收值针对 16 GiB 的测试环境。
 
 ```bash
-python3 -B -m tests.longrun.vae --k2t k2t-fp8.toml --cases V1 V3 --rounds 3
+python3 -B -m tests.longrun.vae --k2t conf/aw64.toml --cases V1 V3 --rounds 3
 ```
 
 ## 实卡长测
 
-Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。默认使用 ASYM、`--compile default`。
+Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。长测固定使用 ASYM。
+默认沿用模板中的编译设置，`--compile` 覆盖档位，`--compile-scope` 仅覆盖 K2T 的编译范围。
+切换长测采用模板中的 VAE 选项，VAE 长测则使用各用例固定的解码选项。
 加 `--dry-run` 可只预览计划，加 `--compile none` 可做不编译的对照。
 
-默认读取根目录的 `k2t.toml` 和 `default.toml`，可用 `--k2t` 和切换测试的 `--zit` 另选模板。
+默认读取根目录的 `k2t.toml` 和 `zit.toml`，可用 `--k2t` 和切换测试的 `--zit` 另选模板。
 沿用权重、步数、LoRA 和 `[model.k2t]` 配置，只取第一条展开后的提示词。每例从首个 seed 开始连续编号，缺省从 42 开始。
 每次在 `outputs/` 下新建独立目录，可用 `--outdir` 更换父目录。脚本不写回模板，不使用模板的输出目录和前缀。
 
-每例检查 PNG 文件清单、可读性、尺寸、归档的推理配置和实际种子。查看 `engine.log` 和逐行写入的
+每例检查 PNG 文件清单、可读性、尺寸、归档的推理配置、实际运行参数和种子。查看 `engine.log` 和逐行写入的
 `results.jsonl`。日志和归档可能包含本地路径及提示词。异常会以非零状态退出，已写入的记录和图片保留。
 
 ### W9 · K2T VAE

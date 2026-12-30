@@ -48,7 +48,7 @@ source env/env-wsl2.sh
 ```
 
 在同一环境中重复加载不会重复添加头文件和动态库目录。确认加载成功后可运行
-`python3 -B src/main.py -c k2t-fp8.toml`。先按[模型说明](../models/README.md)准备权重。
+`python3 -B src/main.py -c k2t.toml`。先按[模型说明](../models/README.md)准备权重。
 
 ## 复现实测设置
 
@@ -88,10 +88,10 @@ t2i_cache --inductor --comgr
 t2i_cache --all --miopen-db
 
 # 只隔离 Inductor 和 Triton，保留日常缓存
-t2i_cache --cold python3 -B src/main.py -c k2t-fp8.toml
+t2i_cache --cold python3 -B src/main.py -c k2t.toml
 
 # 同时隔离 ROCm 编译缓存及用户数据库
-t2i_cache --compile --rocm --miopen-db --cold python3 -B src/main.py -c k2t-fp8.toml
+t2i_cache --compile --rocm --miopen-db --cold python3 -B src/main.py -c k2t.toml
 ```
 
 `--cold` 后紧跟命令及参数，默认选择 `--compile`。临时目录位于工作盘，

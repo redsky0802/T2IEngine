@@ -3,7 +3,7 @@
 在 RX 9070 XT（gfx1201）上，K2T 的 28 个 `ff.down` 都有同一个特点。量化激活和权重的每一行恰好占 **16 KiB**。实验中，我们给两者每行各多留 **64 字节**，仍让 `scaled_mm` 只计算原来的 16384 列。这种布局记为 **aw64**，其中 A 指激活，W 指权重。
 
 这是针对该设备和矩阵形状验证过的运行时方案。默认仍使用紧凑布局，模型文件和量化规则保持不变。
-在 [k2t-fp8.toml](../k2t-fp8.toml) 中，`[model.k2t]` 的 `gemm = "fp8"` 选择 scaled-v2 FP8，
+在 [k2t.toml](../k2t.toml) 中，`[model.k2t]` 的 `gemm = "fp8"` 选择 scaled-v2 FP8，
 `[model.k2t.fp8]` 的 `down_layout = "aw64"` 打开行距特化。它可以搭配 `native` 或 `compact-gqa` 注意力。
 单独对照行距时只改 `down_layout`，把它切回 `"native"` 即可关闭。
 

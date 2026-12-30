@@ -20,14 +20,16 @@ import torch
 from base import BasePipeline
 from config import (
     DEFAULT_K2T_KERNELS,
-    DEFAULT_VAE_OPTIONS,
     CompileMode,
+    CompileScope,
     FP8GemmError,
     K2TKernels,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
+    RuntimeOptions,
     VaeDecodeOptions,
+    resolve_compile_scope,
 )
 from lora import (
     CompiledLoraScales,
@@ -152,6 +154,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         compile_mode: CompileMode,
         loras: tuple[LoraSpec, ...] = (),
         *,
+        compile_scope: CompileScope = CompileScope.AUTO,
         fp8_gemm: bool = False,
         precompute_text: bool = False,
         k2t: K2TKernels = DEFAULT_K2T_KERNELS,
@@ -166,6 +169,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         self._k2t = k2t
         self.strategy = strategy
         self.compile_mode = compile_mode
+        self.compile_scope = resolve_compile_scope(self.model_type, k2t, compile_mode, compile_scope)
         start = time.time()
         logger.info(
             "初始化 %s | 权重 %s | 卸载 %s | 编译 %s",
@@ -174,7 +178,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             strategy.name,
             compile_mode.name,
         )
-        self._pipe = self._load_pipeline(model_id)
+        self._pipe = self._load_pipeline(os.path.expanduser(model_id))
         logger.debug("权重加载与模型配置完成 | 耗时 %.2fs", time.time() - start)
         try:
             # 在 CPU 上完成注入，让预检、Accelerate 和编译器都能看到完整的 DiT。
@@ -273,7 +277,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             vacuum_memory()
 
     def dispatch_pipeline(
-        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+        self, cfg: PipelineConfig, vae_options: VaeDecodeOptions | None = None
     ) -> None:
         if cfg.fp8_gemm != self._fp8_gemm:
             raise FP8GemmError("fp8_gemm 已变化，请重新初始化管线")
@@ -289,7 +293,14 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
         ):
             logger.info("重新检查显存 | 文本预计算 %s", "开启" if cfg.precompute_text else "关闭")
             self._check_vram(cfg.precompute_text)
+        if vae_options is None:
+            vae_options = cfg.runtime.vae
         self._check_decode(cfg, vae_options.tiling)
+        # 初始、完成和中断归档均使用真实管线设置，不能把覆盖写回下一次任务。
+        cfg = copy(cfg)
+        cfg.runtime = RuntimeOptions(
+            self.strategy, self.compile_mode, self.compile_scope, vae_options
+        ).resolved(self.model_type, self._k2t)
         if cfg.loras != self._loras:
             checked = verify_loras(cfg.loras)
             if lora_key(checked) != lora_key(self._loras):
@@ -298,12 +309,10 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
                 set_lora_weights(self.pipe, checked, self._lora_scales)
                 self._loras = checked
             # 归档用实际摘要，不把未指定摘要的输入配置锁定到这次加载的文件。
-            cfg = copy(cfg)
             cfg.loras = checked
         if cfg.precompute_text and self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
             # Accelerate 需要从完整的 DiT 入口触发卸载钩子。归档实际执行的路径。
             logger.info("%s 使用逐步文本融合", self.strategy.name)
-            cfg = copy(cfg)
             cfg.precompute_text = False
         if vae_options.tiling:
             self.pipe.vae.enable_tiling()
@@ -320,7 +329,7 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
                 else nullcontext()
             )
             with float_config:
-                self._run(cfg, vae_options)
+                self._run(cfg, cfg.runtime.vae)
             logger.info("管线执行完毕 | 总耗时 %.2fs", time.time() - start)
         finally:
             if cfg._executed_seeds:

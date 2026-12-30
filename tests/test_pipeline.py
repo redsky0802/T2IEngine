@@ -11,11 +11,13 @@ from PIL import Image
 from tests.engine import (
     BasePipeline,
     CompileMode,
+    CompileScope,
     K2TPipeline,
     ModelType,
     OffloadStrategy,
     PipelineConfig,
     PipelineSession,
+    RuntimeOverrides,
     VaeDecodeOptions,
     ZitPipeline,
     main,
@@ -246,32 +248,36 @@ class PipelineTests(PipelineCase):
         engine = K2TPipeline()
         self.addCleanup(engine.close)
         for fp8, layout in ((False, "a32"), (True, "aw64")):
-            for attention in ("native", "compact-gqa"):
+            for attention, scope, block in (
+                ("native", CompileScope.AUTO, False),
+                ("native", CompileScope.BLOCK, True),
+                ("compact-gqa", CompileScope.AUTO, True),
+                ("compact-gqa", CompileScope.FULL, False),
+            ):
                 kernels = replace(self.cfg.k2t, attention=attention, down_layout=layout)
+                reduction = {
+                    "test_configs.force_filter_reduction_configs": True,
+                    "dynamic_scale_rblock": False,
+                }
                 with (
-                    self.subTest(fp8=fp8, attention=attention),
-                    patch("torch._inductor.list_options", return_value=[
-                        "test_configs.force_filter_reduction_configs", "dynamic_scale_rblock"
-                    ]),
+                    self.subTest(fp8=fp8, attention=attention, scope=scope),
+                    patch("torch._inductor.list_options", return_value=list(reduction)),
                     patch.object(engine, "_load_pipeline") as load,
                 ):
                     engine.init_pipeline(
                         "local", OffloadStrategy.ASYM, CompileMode.DEFAULT,
-                        fp8_gemm=fp8, precompute_text=True, k2t=kernels,
+                        compile_scope=scope, fp8_gemm=fp8, precompute_text=True, k2t=kernels,
                     )
                     dit = load.return_value.transformer
+                    selected = dit.compile_repeated_blocks if block else dit.compile
+                    unused = dit.compile if block else dit.compile_repeated_blocks
+                    unused.assert_not_called()
                     if attention == "compact-gqa":
-                        dit.compile.assert_not_called()
-                        dit.compile_repeated_blocks.assert_called_once_with(
-                            fullgraph=False, dynamic=True,
-                            options={
-                                "test_configs.force_filter_reduction_configs": True,
-                                "dynamic_scale_rblock": False,
-                            },
+                        selected.assert_called_once_with(
+                            fullgraph=False, dynamic=True, options=reduction
                         )
                     else:
-                        dit.compile_repeated_blocks.assert_not_called()
-                        dit.compile.assert_called_once_with(
+                        selected.assert_called_once_with(
                             mode="default", fullgraph=False, dynamic=False
                         )
 
@@ -365,7 +371,7 @@ class PipelineTests(PipelineCase):
 
     def test_text_precompute_config(self) -> None:
         with self.assertRaisesRegex(ValueError, "precompute_text"):
-            PipelineConfig.from_toml_dict({"model": {"precompute_text": True}})
+            PipelineConfig.from_toml_dict({"model": {"model_type": "zit", "precompute_text": True}})
         with self.assertRaisesRegex(TypeError, "precompute_text"):
             PipelineConfig.from_toml_dict(
                 {"model": {"model_type": "k2t", "precompute_text": "true"}}
@@ -523,27 +529,31 @@ class PipelineTests(PipelineCase):
                 self.assertTrue(cfg.precompute_text)
 
     def test_interactive_preflight_failure(self) -> None:
-        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions(), "a.toml", self.cfg)
+        self.cfg.model_id = "test"
+        overrides = RuntimeOverrides(mode=CompileMode.NONE)
         error = vram.VramPreflightError("显存不足")
         with (
             patch("main.setup_pipeline_logger"),
             patch("main.lock_glibc_allocator"),
             patch("builtins.print"),
-            patch("builtins.input", side_effect=["r", "b.toml", "q"]),
+            patch("builtins.input", side_effect=["a.toml", "b.toml", "q"]),
             patch("main.load_config", return_value=(self.cfg, True)),
-            patch("main.init_config", return_value=(True, True, *args)) as init,
+            patch("main.init_config", return_value=(None, overrides)) as init,
             patch.object(PipelineSession, "run", side_effect=[error, None, error]) as run,
             self.assertLogs("main", "ERROR"),
         ):
             main()
             self.assertEqual(run.call_count, 2)
-            init.return_value = (True, False, *args)
+            init.return_value = ("a.toml", overrides)
             with self.assertRaises(SystemExit) as batch:
                 main()
             self.assertEqual(batch.exception.code, 1)
 
     def test_fp8_gemm_config_and_session(self) -> None:
-        for model in ({"fp8_gemm": True}, {"model_type": "k2t", "fp8_gemm": "false"}):
+        for model in (
+            {"model_type": "zit", "fp8_gemm": True},
+            {"model_type": "k2t", "fp8_gemm": "false"},
+        ):
             with self.assertRaisesRegex(ValueError, "fp8_gemm"):
                 PipelineConfig.from_toml_dict({"model": model})
         cfg = PipelineConfig.from_toml_dict({"model": {"model_type": "k2t"}})

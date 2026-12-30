@@ -31,9 +31,9 @@ class LongRunTests(PipelineCase):
         super().setUp()
         self.root = self.cfg.outdir
         self.enterContext(patch.object(common, "ROOT", self.root))
-        for name, model in (("default", "zit"), ("k2t", "k2t")):
-            (self.root / f"{name}.toml").write_text(
-                f'[model]\nmodel_type = "{model}"\n', encoding="utf-8"
+        for model in ("zit", "k2t"):
+            (self.root / f"{model}.toml").write_text(
+                f'[model]\nmodel_type = "{model}"\nmodel_id = "test"\n', encoding="utf-8"
             )
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(common, "start", return_value=self.root))
@@ -62,6 +62,7 @@ class LongRunTests(PipelineCase):
         path.write_text(
             """[model]
 model_type = "k2t"
+model_id = "test"
 fp8_gemm = true
 [generation]
 seeds = [81]
@@ -151,7 +152,7 @@ test = "a {red,blue} tram"
     def test_interrupted_case(self) -> None:
         pipe = self.vae_pipe()
         (self.root / "k2t.toml").write_text(
-            '[model]\nmodel_type = "k2t"\nprecompute_text = true\n', encoding="utf-8"
+            '[model]\nmodel_type = "k2t"\nmodel_id = "test"\nprecompute_text = true\n', encoding="utf-8"
         )
         # 首次预热后中断采样。再次运行必须重新加载，且保留第一次归档。
         pipe.side_effect = [pipe.return_value, KeyboardInterrupt] + [pipe.return_value] * 5

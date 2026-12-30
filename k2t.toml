@@ -5,20 +5,18 @@ model_id = "~/ai/k2t-scaled-v2"
 # model_id = "~/ai/k2t-model"
 
 [model.k2t]
-# 原版用 bf16。scaled-v2 可改为 fp8，需要支持 F.scaled_mm 的设备。
+# 默认兼容原版和 scaled-v2。compact-gqa 需要 scaled-v2 和文本预计算。
 gemm = "bf16"
-# 每次运行按提示词预计算文本融合，预热和各个 seed 共用。
 precompute_text = true
-# scaled-v2 的 bf16 和 fp8 均可选 compact-gqa，需要文本预计算，SDPA 自动选择后端。
-# 原版仅支持 native。切换注意力后，同 seed 的画面可能变化。
+# compact-gqa 会跳过文本填充，同一 seed 下的画面可能改变。
 attention = "native"
 
-# scaled-v2 可选下投影行距。只启用与 gemm 同名的子表，省略时使用 native。
-# a32 仅给 BF16 的 ff.down 激活每行多留 32 字节，权重不变。
+# scaled-v2 BF16 加速时，可改用 attention = "compact-gqa" 并启用下面两行。
 # [model.k2t.bf16]
 # down_layout = "a32"
 
-# 仅在 gemm = "fp8" 时可启用。完整加速配置见 k2t-fp8.toml。
+# scaled-v2 FP8 加速时，将上面的 gemm 改为 "fp8"，attention 改为 "compact-gqa"，
+# 保持 bf16 子表注释，启用下面两行。建议同时更换 generation.prefix 以保留对照。
 # [model.k2t.fp8]
 # down_layout = "aw64"
 
@@ -33,6 +31,19 @@ attention = "native"
 # weight = 0.5
 # 归档自动写入各文件完整的 sha256，重放时校验。
 
+[runtime]
+offload = "asym"
+
+[runtime.compile]
+mode = "default"
+# auto 默认 native 静态完整主干、compact-gqa 动态重复块。
+# scaled-v2 在 default 档位可显式选择 full 或 block。
+scope = "auto"
+
+[runtime.vae]
+tiling = false
+parallel = true
+
 [generation]
 width = 1024
 height = 1024
@@ -41,6 +52,7 @@ seeds = [42]
 steps = 8
 outdir = "./outputs"
 prefix = "k2t"
+# prefix = "k2t-fp8-compact-aw64"
 
 [prompts]
 sample = "A red tram crossing a stone bridge in the rain at dusk. Warm light from the tram windows reflects in the river below."

@@ -10,10 +10,14 @@ try:
     from base import BasePipeline
     from config import (
         CompileMode,
+        CompileScope,
         FP8GemmError,
         ModelType,
         OffloadStrategy,
         PipelineConfig,
+        RuntimeConfigError,
+        RuntimeOptions,
+        RuntimeOverrides,
         VaeDecodeOptions,
         load_config,
     )
@@ -36,6 +40,7 @@ finally:
 __all__ = [
     "BasePipeline",
     "CompileMode",
+    "CompileScope",
     "CompiledLoraScales",
     "FP8GemmError",
     "K2TPipeline",
@@ -45,6 +50,9 @@ __all__ = [
     "ModelType",
     "OffloadStrategy",
     "PipelineConfig",
+    "RuntimeConfigError",
+    "RuntimeOptions",
+    "RuntimeOverrides",
     "PipelineSession",
     "VaeDecodeOptions",
     "ZitPipeline",

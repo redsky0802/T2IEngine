@@ -3,7 +3,7 @@ import itertools
 import logging
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -41,7 +41,7 @@ class OffloadStrategy(StrEnum):
 
 
 class CompileMode(StrEnum):
-    """底层 C++ 静态图编译档位"""
+    """torch.compile 编译档位。"""
 
     NONE = "none"  # 原生 Eager 模式
     DEFAULT = "default"  # 基础算子融合 (兼容动态输入)
@@ -129,10 +129,113 @@ class VaeDecodeOptions:
 
 DEFAULT_K2T_KERNELS = K2TKernels()
 DEFAULT_VAE_OPTIONS = VaeDecodeOptions()
-DEFAULT_MODEL_TYPE: ModelType = ModelType.ZIT
 DEFAULT_OFFLOAD_STRATEGY: OffloadStrategy = OffloadStrategy.ASYM
 DEFAULT_COMPILE_MODE: CompileMode = CompileMode.DEFAULT
-default_cfg_file: str = "default.toml"
+
+
+class CompileScope(StrEnum):
+    """Transformer 的编译边界，与 torch.compile 的 fullgraph 参数无关。"""
+
+    AUTO = "auto"
+    FULL = "full"
+    BLOCK = "block"
+
+
+class RuntimeConfigError(ValueError):
+    """运行选项不兼容。"""
+
+
+def resolve_compile_scope(
+    model: ModelType, kernels: K2TKernels, mode: CompileMode, scope: CompileScope
+) -> CompileScope:
+    if mode == CompileMode.NONE:
+        if scope != CompileScope.AUTO:
+            raise RuntimeConfigError("关闭编译时请省略 scope 或使用 auto")
+        return CompileScope.AUTO  # 不挂载编译器，归档省略 scope
+    if scope == CompileScope.BLOCK and (model != ModelType.K2T or mode != CompileMode.DEFAULT):
+        raise RuntimeConfigError("scope = 'block' 仅支持 K2T scaled-v2 和 mode = 'default'")
+    if scope != CompileScope.AUTO:
+        return scope
+    if model == ModelType.K2T and mode == CompileMode.DEFAULT and kernels.attention == "compact-gqa":
+        return CompileScope.BLOCK
+    return CompileScope.FULL
+
+
+def _runtime_table(value: Any, name: str, allowed: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise RuntimeConfigError(f"[{name}] 必须为表")
+    unknown = value.keys() - allowed
+    if unknown:
+        raise RuntimeConfigError(f"[{name}] 未知字段 {', '.join(sorted(unknown))}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeOptions:
+    offload: OffloadStrategy = DEFAULT_OFFLOAD_STRATEGY
+    mode: CompileMode = DEFAULT_COMPILE_MODE
+    scope: CompileScope = CompileScope.AUTO
+    vae: VaeDecodeOptions = DEFAULT_VAE_OPTIONS
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "RuntimeOptions":
+        table = _runtime_table(value, "runtime", {"offload", "compile", "vae"})
+        comp = _runtime_table(table.get("compile", {}), "runtime.compile", {"mode", "scope"})
+        vae = _runtime_table(table.get("vae", {}), "runtime.vae", {"tiling", "parallel"})
+        for key, item in vae.items():
+            if not isinstance(item, bool):
+                raise RuntimeConfigError(f"runtime.vae.{key} 必须为布尔值")
+        try:
+            return cls(
+                offload=OffloadStrategy(table.get("offload", DEFAULT_OFFLOAD_STRATEGY)),
+                mode=CompileMode(comp.get("mode", DEFAULT_COMPILE_MODE)),
+                scope=CompileScope(comp.get("scope", CompileScope.AUTO)),
+                vae=VaeDecodeOptions(**vae),
+            )
+        except ValueError as exc:
+            raise RuntimeConfigError(f"请检查 [runtime] 的枚举选项，{exc}") from exc
+
+    def resolved(self, model: ModelType, kernels: K2TKernels) -> "RuntimeOptions":
+        scope = resolve_compile_scope(model, kernels, self.mode, self.scope)
+        vae = self.vae if self.offload == OffloadStrategy.ASYM else replace(self.vae, parallel=False)
+        return replace(self, scope=scope, vae=vae)
+
+    def to_dict(self) -> dict[str, Any]:
+        comp = {"mode": self.mode.value}
+        if self.mode != CompileMode.NONE:
+            comp["scope"] = self.scope.value
+        return {
+            "offload": self.offload.value,
+            "compile": comp,
+            "vae": {"tiling": self.vae.tiling, "parallel": self.vae.parallel},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeOverrides:
+    """只保留显式指定的字段。每次读取 TOML 时重新合并，False 也是有效覆盖。"""
+
+    offload: OffloadStrategy | None = None
+    mode: CompileMode | None = None
+    scope: CompileScope | None = None
+    parallel: bool | None = None
+    tiling: bool | None = None
+
+    def apply(self, base: RuntimeOptions) -> RuntimeOptions:
+        scope = self.scope or base.scope
+        # 单独指定 --compile none/extreme 也能重放带有具体范围的归档。
+        if self.scope is None and self.mode in (CompileMode.NONE, CompileMode.EXTREME):
+            scope = CompileScope.AUTO
+        return RuntimeOptions(
+            offload=self.offload or base.offload,
+            mode=self.mode or base.mode,
+            scope=scope,
+            vae=VaeDecodeOptions(
+                parallel=base.vae.parallel if self.parallel is None else self.parallel,
+                tiling=base.vae.tiling if self.tiling is None else self.tiling,
+            ),
+        )
+
 
 # 匹配花括号参数块，如 {A, B, C} 或 {1..5}
 _BRACE_PATTERN: re.Pattern[str] = re.compile(r"\{([^{}]+)\}")
@@ -208,8 +311,9 @@ def _expand_prompts(raw_prompts: dict[str, str]) -> dict[str, str]:
 
 @dataclass(slots=True)
 class PipelineConfig:
-    model_type: ModelType = DEFAULT_MODEL_TYPE
-    model_id: str = "/your_path_to/zit-model"
+    # 保留 Python 侧构造参数的兼容性。读取文件时必须显式声明模型。
+    model_type: ModelType = ModelType.ZIT
+    model_id: str = ""
     width: int = 1024
     height: int = 1024
     count: int = 1
@@ -224,6 +328,7 @@ class PipelineConfig:
     fp8_gemm: bool = False
     precompute_text: bool = False
     k2t: K2TKernels = DEFAULT_K2T_KERNELS
+    runtime: RuntimeOptions = RuntimeOptions()
     # 内部运行态记录：通过命名回调收集实际执行的随机种子
     _executed_seeds: list[int] = field(default_factory=list, init=False, repr=False)
 
@@ -237,6 +342,7 @@ class PipelineConfig:
                 "model_type": str(self.model_type),
                 "model_id": self.model_id,
             },
+            "runtime": self.runtime.to_dict(),
             "generation": {
                 "width": self.width,
                 "height": self.height,
@@ -265,21 +371,17 @@ class PipelineConfig:
     @classmethod
     def from_toml_dict(cls, data: dict[str, Any], directory: Path = Path(".")) -> "PipelineConfig":
         default_inst: PipelineConfig = cls.default()
-        gen_data: dict[str, Any] = data.get("generation") or {}
-        model_data: dict[str, Any] = data.get("model") or {}
+        gen_data = data.get("generation", {})
+        model_data = data.get("model", {})
+        if not isinstance(model_data, dict) or not isinstance(gen_data, dict):
+            raise ValueError("[model] 和 [generation] 必须为表")
 
-        raw_type: Any = model_data.get("model_type")
-        if raw_type is not None:
-            try:
-                model_type = ModelType(str(raw_type).lower())
-            except ValueError:
-                logger.warning(
-                    f"未知的模型类型 '{raw_type}'，已回退至默认类型: {default_inst.model_type.name}"
-                )
-                model_type = default_inst.model_type
-        else:
-            model_type = default_inst.model_type
-
+        if "model_type" not in model_data:
+            raise ValueError("请在 [model] 显式指定 model_type 为 zit 或 k2t")
+        model_type = ModelType(str(model_data["model_type"]).lower())
+        model_id = model_data.get("model_id", "")
+        if not isinstance(model_id, str):
+            raise ValueError("model.model_id 必须为字符串")
         fp8_gemm, precompute_text, k2t = _parse_k2t(model_data, model_type)
 
         outdir_val: Any = gen_data.get("outdir")
@@ -305,7 +407,8 @@ class PipelineConfig:
 
         return cls(
             model_type=model_type,
-            model_id=str(model_data.get("model_id") or default_inst.model_id),
+            runtime=RuntimeOptions.from_dict(data.get("runtime", {})),
+            model_id=model_id,
             fp8_gemm=fp8_gemm,
             precompute_text=precompute_text,
             k2t=k2t,
@@ -431,158 +534,91 @@ class PipelineConfig:
             return False
 
 
-def _prompt_bool(label: str, current: bool) -> bool:
-    while True:
-        print(f"{label} (y/n，回车保持 {'y' if current else 'n'}):")
-        answer = input().strip().lower()
-        if not answer:
-            return current
+def prompt_runtime_env(
+    cfg: PipelineConfig | None, overrides: RuntimeOverrides
+) -> RuntimeOverrides:
+    """回车保留已有覆盖，不把当前 TOML 的值固定到下一个配置。"""
+    current = overrides.apply(cfg.runtime if cfg else RuntimeOptions())
+    print("交互设置，回车保持，输入 - 取消对应运行参数的覆盖。")
+    if cfg is not None:
+        print("本次手动模型设置只用于 i，重读配置时恢复文件的值。")
+        model = input(f"模型类型 zit/k2t [{cfg.model_type}]: ").strip().lower()
+        if model:
+            try:
+                cfg.model_type = ModelType(model)
+            except ValueError:
+                logger.warning("忽略未知模型类型 %s", model)
+        cfg.model_id = input(f"模型路径 [{cfg.model_id}]: ").strip() or cfg.model_id
+
+    def choice(label: str, value: StrEnum, previous: Any) -> Any:
+        choices = "/".join(type(value))
+        answer = input(f"{label} {choices} [{value}]: ").strip().lower()
+        if not answer or answer == "-":
+            return previous if not answer else None
+        try:
+            return type(value)(answer)
+        except ValueError:
+            logger.warning("忽略无效选项 %s", answer)
+            return previous
+
+    def flag(label: str, value: bool, previous: bool | None) -> bool | None:
+        answer = input(f"{label} y/n [{'y' if value else 'n'}]: ").strip().lower()
         if answer in ("y", "n"):
             return answer == "y"
-        print("请输入 y 或 n。")
+        if answer == "-":
+            return None
+        if answer:
+            logger.warning("忽略无效选项 %s", answer)
+        return previous
 
-
-def prompt_runtime_env(
-    cfg: PipelineConfig,
-    strategy: OffloadStrategy,
-    compile_mode: CompileMode,
-    vae_options: VaeDecodeOptions,
-) -> tuple[OffloadStrategy, CompileMode, VaeDecodeOptions]:
-    """交互式更新模型、卸载策略、编译档位和 VAE 解码选项。"""
-    print("交互设置: 运行环境 (直接回车保持当前状态)")
-    print(
-        "[注意] 模型类型与路径允许手动指定，但始终会被最新读取的配置文件覆盖"
+    return RuntimeOverrides(
+        offload=choice("卸载策略", current.offload, overrides.offload),
+        mode=choice("编译档位", current.mode, overrides.mode),
+        scope=choice("编译范围", current.scope, overrides.scope),
+        parallel=flag("VAE 自动批量解码 (ASYM)", current.vae.parallel, overrides.parallel),
+        tiling=flag("VAE 分片解码", current.vae.tiling, overrides.tiling),
     )
 
-    type_options = "/".join(t.value for t in ModelType)
-    print(f"模型类型 (当前 {cfg.model_type.name}, 可选 {type_options}):")
-    new_type = input().strip().lower()
-    if new_type:
-        try:
-            cfg.model_type = ModelType(new_type)
-        except ValueError:
-            logger.warning(
-                f"已忽略无效模型类型 '{new_type}'，保持当前参数: {cfg.model_type.name}"
-            )
 
-    current_model = cfg.model_id if cfg.model_id else "未指定"
-    print(f"模型路径 (当前 {current_model}):")
-    new_model = input().strip()
-    if new_model:
-        cfg.model_id = new_model
-
-    strat_options = "/".join(s.value for s in OffloadStrategy)
-    print(f"卸载策略 (当前 {strategy.name}, 可选 {strat_options}):")
-    new_strat = input().strip().lower()
-    if new_strat:
-        try:
-            strategy = OffloadStrategy(new_strat)
-        except ValueError:
-            logger.warning(
-                f"已忽略无效策略 '{new_strat}'，保持当前参数: {strategy.name}"
-            )
-
-    comp_options = "/".join(c.value for c in CompileMode)
-    print(f"编译档位 (当前 {compile_mode.name}, 可选 {comp_options}):")
-    new_comp = input().strip().lower()
-    if new_comp:
-        try:
-            compile_mode = CompileMode(new_comp)
-        except ValueError:
-            logger.warning(
-                f"已忽略无效档位 '{new_comp}'，保持当前参数: {compile_mode.name}"
-            )
-
-    vae_options = VaeDecodeOptions(
-        parallel=_prompt_bool("VAE 自动批量解码 (ASYM)", vae_options.parallel),
-        tiling=_prompt_bool("VAE 分片解码", vae_options.tiling),
-    )
-    return strategy, compile_mode, vae_options
-
-
-def load_config(toml_path: str = default_cfg_file) -> tuple[PipelineConfig, bool]:
-    """读取 TOML 配置文件，若文件缺失则回退并写入缺省参数"""
-    default_config: PipelineConfig = PipelineConfig.default()
+def load_config(toml_path: str) -> tuple[PipelineConfig, bool]:
+    """只读取显式指定的文件。失败时调用方保留当前配置。"""
     try:
-        with open(toml_path, "rb") as f:
-            data: dict[str, Any] = tomllib.load(f)
-        cfg = PipelineConfig.from_toml_dict(data, Path(toml_path).parent)
-    except FileNotFoundError:
-        toml_string: str = tomli_w.dumps(default_config.to_toml_dict())
-        logger.warning(
-            f"配置文件 {toml_path} 缺失，已回退至缺省参数: \n\n{toml_string}"
-        )
-        return default_config, False
-    except Exception as e:
-        logger.error(f"配置文件解析失败: {e}")
-        return default_config, False
-
-    return cfg, True
+        path = Path(toml_path).expanduser()
+        with path.open("rb") as f:
+            cfg = PipelineConfig.from_toml_dict(tomllib.load(f), path.parent)
+        if not cfg.model_id.strip():
+            raise ValueError("配置文件缺少 model.model_id")
+        return cfg, True
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        logger.error("配置文件 %s 加载失败，%s", toml_path, exc)
+        return PipelineConfig.default(), False
 
 
-def init_config() -> (
-    tuple[bool, bool, OffloadStrategy, CompileMode, VaeDecodeOptions, str, PipelineConfig]
-):
-    """解析命令行参数与显存调度策略，初始化执行状态"""
+def init_config() -> tuple[str | None, RuntimeOverrides]:
     parser = argparse.ArgumentParser(description="T2I 本地推理引擎")
     parser.add_argument(
-        "-c",
-        "--config",
-        type=str,
-        default=None,
-        help="输入配置文件路径以执行单次批处理 (留空则进入交互模式)",
-    )
-
-    # 利用 StrEnum 在 CLI 边界自动收敛类型并拦截非法输入
-    parser.add_argument(
-        "-o",
-        "--offload",
-        type=OffloadStrategy,
-        choices=list(OffloadStrategy),
-        default=DEFAULT_OFFLOAD_STRATEGY,
-        help="硬件显存调度策略",
+        "-c", "--config", help="指定 TOML 批处理，省略时进入待选配置的交互模式"
     )
     parser.add_argument(
-        "--compile",
-        type=CompileMode,
-        choices=list(CompileMode),
-        default=DEFAULT_COMPILE_MODE,
-        help="底层算子编译档位",
+        "-o", "--offload", type=OffloadStrategy, choices=list(OffloadStrategy), help="卸载策略"
     )
     parser.add_argument(
-        "--vae-parallel",
-        action=argparse.BooleanOptionalAction,
-        default=DEFAULT_VAE_OPTIONS.parallel,
-        help="ASYM 自动按显存选择 VAE 解码批量（1–8 张，默认开启）",
+        "--compile", type=CompileMode, choices=list(CompileMode), help="编译档位"
     )
     parser.add_argument(
-        "--vae-tiling",
-        action=argparse.BooleanOptionalAction,
-        default=DEFAULT_VAE_OPTIONS.tiling,
-        help="开启 VAE 分片解码（512 像素，重叠 25%%，默认关闭）",
+        "--compile-scope", type=CompileScope, choices=list(CompileScope),
+        help="主干编译范围，block 仅支持 K2T scaled-v2 的 default 档位",
     )
-    args: argparse.Namespace = parser.parse_args()
-    vae_options = VaeDecodeOptions(parallel=args.vae_parallel, tiling=args.vae_tiling)
-
-    init_ok: bool = True
-    is_interactive: bool = args.config is None
-    cfg_name: str = ""
-    cfg: PipelineConfig = PipelineConfig.default()
-
-    if args.config:
-        cfg_name = args.config
-        cfg, loaded_ok = load_config(args.config)
-        if not loaded_ok:
-            logger.error(f"配置文件加载失败: {cfg_name}")
-            init_ok = False
-        elif not cfg.model_id:
-            logger.error("配置文件缺少核心参数: model_id")
-            init_ok = False
-    else:
-        cfg, loaded_ok = load_config(default_cfg_file)
-        cfg_name = default_cfg_file if loaded_ok else ""
-        if not cfg.model_id:
-            logger.error("内部缺省配置缺少核心参数: model_id")
-            init_ok = False
-
-    return init_ok, is_interactive, args.offload, args.compile, vae_options, cfg_name, cfg
+    parser.add_argument(
+        "--vae-parallel", action=argparse.BooleanOptionalAction,
+        help="ASYM 自动按显存选择 VAE 解码批量（1–8 张）",
+    )
+    parser.add_argument(
+        "--vae-tiling", action=argparse.BooleanOptionalAction,
+        help="VAE 分片解码（512 像素，重叠 25%%）",
+    )
+    args = parser.parse_args()
+    return args.config, RuntimeOverrides(
+        offload=args.offload, mode=args.compile, scope=args.compile_scope,
+        parallel=args.vae_parallel, tiling=args.vae_tiling,
+    )

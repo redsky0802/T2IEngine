@@ -11,11 +11,9 @@ import torch
 from PIL import Image
 
 from tests.engine import (
-    CompileMode,
     K2TPipeline,
     LatentItem,
     ModelType,
-    OffloadStrategy,
     PipelineConfig,
     VaeDecodeOptions,
     vram_reserve_bytes,
@@ -49,12 +47,13 @@ CASES = {
 class MeasuredK2T(K2TPipeline):
     """沿用真实的采样、预算和重试路径，单独统计 VAE 已就位后的解码区间。"""
 
-    def load(self, cfg: PipelineConfig, mode: CompileMode) -> None:
+    def load(self, cfg: PipelineConfig) -> None:
         self.init_pipeline(
             cfg.model_id,
-            OffloadStrategy.ASYM,
-            mode,
+            cfg.runtime.offload,
+            cfg.runtime.mode,
             cfg.loras,
+            compile_scope=cfg.runtime.scope,
             fp8_gemm=cfg.fp8_gemm,
             precompute_text=cfg.precompute_text,
             k2t=cfg.k2t,
@@ -124,26 +123,29 @@ class MeasuredK2T(K2TPipeline):
 def run_case(
     engine: MeasuredK2T,
     template: PipelineConfig,
-    mode: CompileMode,
     root: Path,
     label: str,
     case: Case,
     retry_interrupt: bool,
 ) -> str:
-    cfg = common.job(replace(template, width=case.width, height=1024), root / label, case.count)
+    runtime = replace(template.runtime, vae=case.options)
+    cfg = common.job(
+        replace(template, width=case.width, height=1024, runtime=runtime), root / label, case.count
+    )
     for attempt in range(2):
         cfg.outdir.mkdir()
         record(
             root,
             "begin",
             case=cfg.outdir.name,
+            runtime=cfg.runtime.to_dict(),
             tiling=case.options.tiling,
             parallel=case.options.parallel,
             expected=case.batches(case.batch),
         )
         start = time.monotonic()
         try:
-            engine.dispatch_pipeline(cfg, case.options)
+            engine.dispatch_pipeline(cfg)
             break
         except KeyboardInterrupt:
             record(root, "interrupted", case=cfg.outdir.name)
@@ -151,7 +153,7 @@ def run_case(
                 raise
         # 离开 except 后再清理，避免回溯持有旧权重。保留中断现场。
         engine.close()
-        engine.load(cfg, mode)
+        engine.load(cfg)
         cfg = replace(cfg, outdir=root / (label + "-retry"))
     elapsed = time.monotonic() - start
     common.verify(cfg)
@@ -182,8 +184,8 @@ def main() -> int:
     args = p.parse_args()
     if len(set(args.cases)) != len(args.cases):
         p.error("用 --rounds 重复执行，--cases 不能重复")
-    cfg = common.template(args.k2t, ModelType.K2T)
-    print(f"K2T 模型目录 {cfg.model_id}")
+    cfg = common.template(args.k2t, ModelType.K2T, args)
+    print(f"K2T 模型目录 {cfg.model_id} 编译 {cfg.runtime.to_dict()['compile']}")
     for name in args.cases:
         case = CASES[name]
         print(
@@ -198,14 +200,13 @@ def main() -> int:
     engine = MeasuredK2T()
     results = []
     try:
-        engine.load(cfg, args.compile)
+        engine.load(cfg)
         for i in range(1, args.rounds + 1):
             for name in args.cases:
                 results.append(
                     run_case(
                         engine,
                         cfg,
-                        args.compile,
                         root,
                         f"{i:03}-{name}",
                         CASES[name],

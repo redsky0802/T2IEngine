@@ -11,9 +11,7 @@ import torch
 from tests.engine import (
     K2TPipeline,
     ModelType,
-    OffloadStrategy,
     PipelineSession,
-    VaeDecodeOptions,
     ZitPipeline,
 )
 from tests.longrun import common
@@ -70,7 +68,7 @@ class SwitchSession(PipelineSession):
 
 def main() -> int:
     p = common.parser(__doc__ or "", rounds=5)
-    p.add_argument("--zit", type=Path, default=common.ROOT / "default.toml")
+    p.add_argument("--zit", type=Path, default=common.ROOT / "zit.toml")
     p.add_argument(
         "--max-rss-growth-mib",
         type=common.positive,
@@ -79,11 +77,14 @@ def main() -> int:
     args = p.parse_args()
     if args.max_rss_growth_mib is not None and args.rounds < 3:
         p.error("检查 RSS 增长至少需要三轮")
-    templates = (common.template(args.zit, ModelType.ZIT), common.template(args.k2t, ModelType.K2T))
+    templates = (
+        common.template(args.zit, ModelType.ZIT, args),
+        common.template(args.k2t, ModelType.K2T, args),
+    )
     for cfg in templates:
         print(
             f"{cfg.model_type} {cfg.model_id} {cfg.width}×{cfg.height} steps={cfg.steps} "
-            f"fp8_gemm={cfg.fp8_gemm} LoRA={len(cfg.loras)}"
+            f"fp8_gemm={cfg.fp8_gemm} LoRA={len(cfg.loras)} {cfg.runtime.to_dict()}"
         )
     print(f"ZIT → K2T × {args.rounds} 轮，共 {args.rounds * 2} 张")
     if args.dry_run:
@@ -96,11 +97,11 @@ def main() -> int:
                 label = f"{i:03}-{source.model_type}"
                 cfg = common.job(source, root / label, 1)
                 cfg.outdir.mkdir()
-                record(root, "begin", case=label)
+                record(root, "begin", case=label, runtime=cfg.runtime.to_dict())
                 torch.cuda.reset_peak_memory_stats()
                 before = torch.cuda.memory_stats()
                 start = time.monotonic()
-                session.run(cfg, OffloadStrategy.ASYM, args.compile, VaeDecodeOptions())
+                session.run(cfg)
                 elapsed = time.monotonic() - start
                 common.verify(cfg)
                 stats = torch.cuda.memory_stats()

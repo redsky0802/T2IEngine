@@ -16,8 +16,11 @@ from PIL import Image
 
 from tests.engine import (
     CompileMode,
+    CompileScope,
     ModelType,
+    OffloadStrategy,
     PipelineConfig,
+    RuntimeOverrides,
     load_config,
     lock_glibc_allocator,
     verify_loras,
@@ -37,8 +40,10 @@ def positive(value: str) -> int:
 def parser(description: str, rounds: int) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--k2t", type=Path, default=ROOT / "k2t.toml")
+    p.add_argument("--compile", type=CompileMode, choices=list(CompileMode))
     p.add_argument(
-        "--compile", type=CompileMode, choices=list(CompileMode), default=CompileMode.DEFAULT
+        "--compile-scope", type=CompileScope, choices=list(CompileScope),
+        help="覆盖 K2T 的编译范围，切换长测中的 ZIT 仍按模板编译",
     )
     p.add_argument("--rounds", type=positive, default=rounds, help=f"重复轮数（默认 {rounds}）")
     p.add_argument("--outdir", type=Path, default=ROOT / "outputs", help="在这里创建独立结果目录")
@@ -46,12 +51,24 @@ def parser(description: str, rounds: int) -> argparse.ArgumentParser:
     return p
 
 
-def template(path: Path, model: ModelType) -> PipelineConfig:
+def template(
+    path: Path, model: ModelType, args: argparse.Namespace | None = None
+) -> PipelineConfig:
     cfg, ok = load_config(str(path.expanduser().resolve()))
     if not ok or cfg.model_type != model or not cfg.prompts:
         raise ValueError(f"{path} 需要有效的 {model} 配置和提示词")
     # 只使用第一条展开的提示词，固定键名和文件名前缀，避免覆盖日常输出。
-    return replace(cfg, prompts={"sample": next(iter(cfg.prompts.values()))}, prefix=model.value)
+    overrides = RuntimeOverrides(
+        offload=OffloadStrategy.ASYM,
+        mode=args.compile if args else None,
+        scope=args.compile_scope if args and model == ModelType.K2T else None,
+    )
+    runtime = overrides.apply(cfg.runtime).resolved(model, cfg.k2t)
+    cfg.k2t.validate(cfg.fp8_gemm, cfg.precompute_text, runtime.offload)
+    return replace(
+        cfg, prompts={"sample": next(iter(cfg.prompts.values()))}, prefix=model.value,
+        runtime=runtime,
+    )
 
 
 def job(cfg: PipelineConfig, directory: Path, count: int) -> PipelineConfig:
@@ -72,7 +89,7 @@ def verify(cfg: PipelineConfig) -> None:
     with (cfg.outdir / f"{cfg.prefix}.toml").open("rb") as stream:
         saved = tomllib.load(stream)
     expected_cfg = replace(cfg, loras=verify_loras(cfg.loras)).to_toml_dict()
-    for key in ("model", "generation", "prompts", "loras"):
+    for key in ("model", "runtime", "generation", "prompts", "loras"):
         if saved.get(key) != expected_cfg.get(key):
             raise ValueError(f"归档 [{key}] 与用例不一致")
 
@@ -115,7 +132,8 @@ def start(suite: str, args: argparse.Namespace) -> Path:
         torch=torch.__version__,
         hip=torch.version.hip,
         gpu=torch.cuda.get_device_name(),
-        compile=args.compile,
+        compile_override=args.compile,
+        k2t_scope_override=args.compile_scope,
         rounds=args.rounds,
         command=sys.argv,
         find_mode=os.getenv("MIOPEN_FIND_MODE"),
