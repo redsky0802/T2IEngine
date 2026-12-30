@@ -101,7 +101,7 @@ def record(root: Path, event: str, **fields: object) -> None:
     print(line, flush=True)
 
 
-def start(suite: str, args: argparse.Namespace) -> Path:
+def start(suite: str, args: argparse.Namespace, **details: object) -> Path:
     lock_glibc_allocator()
     Image.preinit()
     if not torch.cuda.is_available():
@@ -138,5 +138,6 @@ def start(suite: str, args: argparse.Namespace) -> Path:
         command=sys.argv,
         find_mode=os.getenv("MIOPEN_FIND_MODE"),
         disable_find_db=os.getenv("MIOPEN_DEBUG_DISABLE_FIND_DB"),
+        **details,
     )
     return root

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run or import the test/0004 suite with the runner delivered in test/0005."""
+"""Run or import the test/0004 suite with the test/0006 runner."""
 from __future__ import annotations
 
 import argparse
@@ -33,7 +33,7 @@ GROUPS = {
     "pipeline": "pipeline compile k2t",
     "memory": "vram preflight k2t_vae",
     "ops": "k2t_text k2t_fp8 k2t_a32 k2t_aw64",
-    "longrun": "longrun",
+    "longrun": "longrun runner",
 }
 SUITES = {
     "env": "pip check 和 Bash 环境测试",
@@ -44,12 +44,13 @@ SUITES = {
     "aw64": "AW64 实卡往返",
     "w9": "K2T VAE，默认 V1–V6",
     "w10": "ZIT / K2T 切换，默认 5 轮",
-    "interrupt": "V1 采样、V3 解码各手动 Ctrl-C 一次",
+    "interrupt": "手动中断恢复，可单选 V1 采样或 V3 解码",
     "strict": "全仓 Zuban 严格检查（独立项目）",
     "config": "配置与会话", "models": "模型与 LoRA", "pipeline": "推理与编译",
     "memory": "显存与解码", "ops": "K2T 算子", "longrun": "长测入口单测",
 }
 BUNDLE = ["env", "zuban", "inductor", "preview", "aw64", "w9", "w10"]
+INTERRUPT_CASES = ("V1", "V3")
 REPORT = dict[str, Any]
 DEVICE_PROBE = """import json, torch
 cuda = torch.cuda
@@ -125,6 +126,8 @@ def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
     opts = [part for key in ("k2t", "compile", "compile_scope") if (v := getattr(a, key))
             for part in ("--" + key.replace("_", "-"), v)]
     vae = PYTHON + ["-m", "tests.longrun.vae", *opts]
+    interrupt = vae + ["--cases", *(a.cases or INTERRUPT_CASES), "--retry-interrupt",
+                       "--rounds", str(a.w9_rounds)]
     switch = PYTHON + ["-m", "tests.longrun.switch", *opts]
     if a.zit:
         switch += ["--zit", a.zit]
@@ -149,8 +152,7 @@ def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
                      "T2I_TEST_AW64")],
         "preview": [Job("preview-w9", vae + ["--dry-run"]), Job("preview-w10", switch + ["--dry-run"])],
         "w9": [Job("w9", vae + out)], "w10": [Job("w10", switch + out)],
-        "interrupt": [Job("interrupt", PYTHON + ["-m", "tests.longrun.vae", *opts,
-                                                "--cases", "V1", "V3", "--retry-interrupt", *out])],
+        "interrupt": [Job("interrupt", interrupt + out)],
     }
     for key, group in GROUPS.items():
         commands[key] = [Job(key, unit + ["-v"] + [f"tests.test_{s}" for s in group.split()])]
@@ -164,7 +166,7 @@ def describe(job: Job) -> str:
 def run_job(job: Job, engine: Path, folder: Path) -> REPORT:
     print(f"\n[{job.name}] {describe(job)}", flush=True)
     if job.name == "interrupt":
-        print("请在 V1 正式采样和 V3 阶段四解码各按一次 Ctrl-C，重跑时不要再按。", flush=True)
+        print("请等候目标阶段的提示，每例仅按一次 Ctrl-C，自动重跑时不要再按。", flush=True)
     env = os.environ.copy()
     for key in ("T2I_TEST_AW64", "T2I_TEST_INDUCTOR"):
         env.pop(key, None)
@@ -234,7 +236,9 @@ def run_files(path: Path) -> list[Path]:
 
 def inspect_run(path: Path) -> REPORT:
     info: REPORT = {"missing": [s for s in ("engine.log", "results.jsonl") if not (path/s).is_file()],
-                    "interruptions": [], "summary": None, "start": None, "invalid_lines": []}
+                    "interruptions": [], "interrupt_events": [], "summary": None,
+                    "start": None, "invalid_lines": []}
+    recovered = set()
     if (path / "results.jsonl").exists():
         with (path / "results.jsonl").open("rb") as f:
             for n, line in enumerate(f, 1):
@@ -250,6 +254,22 @@ def inspect_run(path: Path) -> REPORT:
                     info[kind] = event
                 if kind == "interrupted":
                     info["interruptions"].append(event.get("case"))
+                    info["interrupt_events"].append(event)
+                if kind == "decode" and event.get("status") == "PASS":
+                    recovered.add(str(event.get("case")))
+    start = info["start"] or {}
+    targets = start.get("interrupt_targets")
+    if isinstance(targets, dict):
+        pending = {}
+        for label, phase in targets.items():
+            hits = [e for e in info["interrupt_events"] if e.get("case") == label]
+            if len(hits) != 1 or hits[0].get("phase") != phase or hits[0].get("target_hit") is not True:
+                pending[label] = f"缺少 {phase} 中断证据"
+            elif label + "-retry" not in recovered:
+                pending[label] = "缺少重跑 PASS"
+        info["interrupt_pending"] = pending
+    elif "--retry-interrupt" in (start.get("command") or []):
+        info["interrupt_pending"] = {"legacy": "旧记录缺少中断阶段，需人工核对"}
     info["directories"] = sorted(p.name for p in path.iterdir() if p.is_dir())
     return info
 
@@ -324,10 +344,8 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
         info = report["runs"][p.name] = inspect_run(p)
         if info["missing"] or not info["summary"] or info["invalid_lines"]:
             print(f"记录不完整，保留现场 {p.name}", file=sys.stderr)
-        start = info["start"] or {}
-        if ("--retry-interrupt" in (start.get("command") or [])
-                and not {"001-V1", "001-V3"}.issubset(info["interruptions"])):
-            print(f"中断证据不足，需核对 V1、V3 的实际中断阶段 {p.name}", file=sys.stderr)
+        for label, reason in info.get("interrupt_pending", {}).items():
+            print(f"{p.name} {label} {reason}", file=sys.stderr)
     report["ended"] = now()
     save(record, report)
     (batch / "commit.txt").write_text(message(report), encoding="utf-8")
@@ -454,19 +472,24 @@ def publish(repo: Path, batch: Path, report: REPORT, push: bool) -> None:
 
 
 def menu(a: argparse.Namespace, root: Path) -> None:
-    print("0 导入保留的现场（不重跑）")
+    width = max(map(len, SUITES))
+    print(f" 0  {'collect':{width}}  导入保留的现场（不重跑）")
     names = list(SUITES)
     for i, name in enumerate(names, 1):
-        print(f"{i:2}  {name:10} {SUITES[name]}")
-    print("all  " + " ".join(BUNDLE))
+        print(f"{i:2}  {name:{width}}  {SUITES[name]}")
+    print(f"    {'all':{width}}  " + " ".join(BUNDLE))
     selection = input("选编号或名称，空格分隔，回车退出 > ").lower().replace(",", " ").split()
     if not selection:
         raise SystemExit(0)
-    if selection == ["0"]:
-        choices = sorted(p for p in (root / "outputs").glob("longrun-*") if RUN_NAME.fullmatch(p.name))
+    if selection in (["0"], ["collect"]):
+        choices = sorted(p for p in (root / "outputs").glob("longrun-*")
+                         if RUN_NAME.fullmatch(p.name) and not p.is_symlink() and p.is_dir())
         require(bool(choices), "outputs/ 下没有旧长测，其他路径可用 --collect 指定")
+        width = max(len(p.name) for p in choices)
+        digits = len(str(len(choices)))
         for i, path in enumerate(choices, 1):
-            print(i, path.name, time.strftime("%F %T", time.localtime(path.stat().st_mtime)))
+            stamp = time.strftime("%F %T", time.localtime(path.stat().st_mtime))
+            print(f"{i:>{digits}}  {path.name:{width}}  {stamp}")
         picks = input("输入要导入的编号，按退出码顺序排列 > ").split()
         require(bool(picks) and all(s.isdigit() and 1 <= int(s) <= len(choices) for s in picks),
                 "需要有效目录编号")
@@ -482,6 +505,9 @@ def menu(a: argparse.Namespace, root: Path) -> None:
         a.tests = [names[int(s) - 1] if s.isdigit() and 1 <= int(s) <= len(names) else s
                    for s in selection]
         require(all(s in SUITES or s == "all" for s in a.tests), "无效测试项目")
+        if a.tests == ["interrupt"] and not a.cases:
+            pick = input("中断项目 V1 / V3，回车两项都测 > ").strip().upper()
+            a.cases = pick.replace(",", " ").split() or None
     print("归档平台", a.platform)
     if not a.plan and not a.commit:
         action = input("仅本地保存 [回车] / 提交 archive [c] / 提交并推送 [p] > ").strip().lower()
@@ -490,7 +516,7 @@ def menu(a: argparse.Namespace, root: Path) -> None:
 
 
 def parse() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="test/0005 运行器，采集 test/0004 测试集。无参数时开启交互菜单。")
+    parser = argparse.ArgumentParser(description="test/0006 运行器，采集 test/0004 测试集。无参数时开启交互菜单。")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tests", nargs="+", type=str.lower, choices=["all", *SUITES])
     mode.add_argument("--collect", nargs="+", type=Path, help="导入指定的旧长测目录，不重新运行")
@@ -503,7 +529,8 @@ def parse() -> argparse.Namespace:
     parser.add_argument("--exits", nargs="+", help="仅导入，按顺序填写退出码，未知填 ?")
     parser.add_argument("--k2t")
     parser.add_argument("--zit")
-    parser.add_argument("--cases", nargs="+", choices=[f"V{i}" for i in range(1, 7)])
+    parser.add_argument("--cases", nargs="+", type=str.upper, choices=[f"V{i}" for i in range(1, 7)],
+                        help="W9 / 预览选 V1–V6，interrupt 仅选 V1 或 V3，默认两项")
     parser.add_argument("--w9-rounds", type=int, default=1)
     parser.add_argument("--w10-rounds", type=int, default=5)
     parser.add_argument("--max-rss-growth-mib", type=int, help="可选 W10 RSS 增长上限")
@@ -523,9 +550,12 @@ def parse() -> argparse.Namespace:
     require(a.w9_rounds >= 1 and a.w10_rounds >= 1, "轮数必须为正数")
     if a.max_rss_growth_mib is not None:
         require(a.max_rss_growth_mib > 0 and a.w10_rounds >= 3, "RSS 上限需大于零且 W10 至少三轮")
-    if a.tests:
-        require(not a.cases or (len(set(a.cases)) == len(a.cases)
-                and bool(set(a.tests) & {"all", "w9", "preview"})), "仅 W9 和预览支持不重复的 --cases")
+    if a.cases:
+        require(bool(set(a.tests or []) & {"all", "w9", "preview", "interrupt"}),
+                "--cases 只适用于 W9、预览和中断恢复")
+        require(len(set(a.cases)) == len(a.cases), "--cases 不能重复")
+        if "interrupt" in a.tests:
+            require(set(a.cases).issubset(INTERRUPT_CASES), "中断恢复只支持 V1、V3")
     if a.collect:
         a.collect = [p.expanduser().absolute() for p in a.collect]
         require(len({p.name for p in a.collect}) == len(a.collect), "所选目录重名")

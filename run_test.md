@@ -1,6 +1,6 @@
 # T2IEngine 测试与长测归档
 
-`test/0005` 在引擎根目录增加运行器与本文档，沿用 `test/0004` 测试集和结果路径。运行器只用 Python 3.11+ 标准库和系统 Git，各项目复用引擎自己的依赖与测试。默认在当前目录查找引擎，在同级目录查找 `T2IEngine-archive`。使用自己的本机 Git 身份和凭据。日志、图片、提示词和路径只适合放在私有仓库。
+`test/0006` 在 `test/0005` 的运行器上增加单项中断补测，沿用 `test/0004` 测试集和结果路径。运行器只用 Python 3.11+ 标准库和系统 Git，各项目复用引擎自己的依赖与测试。默认在当前目录查找引擎，在同级目录查找 `T2IEngine-archive`。使用自己的本机 Git 身份和凭据。日志、图片、提示词和路径只适合放在私有仓库。
 
 ## 补交安装运行器之前的结果
 
@@ -66,7 +66,24 @@ python -B run_test.py --tests w10 --w10-rounds 5 --compile default
 python -B run_test.py --tests interrupt
 ```
 
-人工中断时在 V1 正式采样、V3 阶段四解码各按一次 Ctrl-C，重跑时不要再次中断。运行器转发信号并记录时刻，原测试的 `interrupted` 与 `-retry` 目录仍用于核实恢复。自动退出 0 不能代替人工中断证据。
+### 单独补测中断恢复
+
+无参数运行时单选 `9`，输入 `V3` 或 `V1`，回车默认两项。命令行同样支持单选，`--w9-rounds` 指定轮数，默认一轮。若同时选择 W9 和中断，显式传入的 `--cases` 作用于两者，只能选 V1、V3。单独运行 `--tests w9 --cases V3` 只检查正常解码。
+
+在 Gentoo 的 ROCm 环境下仅补 V3，以下第二条命令会把结果提交并推送到私有 archive。只保存在本地可省略 `--commit --push`。
+
+```bash
+python -B run_test.py --tests interrupt --cases V3 --plan
+python -B run_test.py --tests interrupt --cases V3 --platform gentoo --commit --push
+```
+
+等到提示 **V3 VAE 解码开始，现在按一次 Ctrl-C**，立即按一次，随后等待自动重载和重跑。V1 的提示在正式采样开始时出现。重跑期间再按会取消。运行器记录信号转发时间，子进程单独记录实际捕获中断的位置。
+
+- `results.jsonl` 的 `start.interrupt_targets` 按轮列出目标。`interrupted` 记录实际阶段、是否命中、开始采样的次数、尝试批量、完成批量、异常返回时的 PNG 清单和是否将重跑。保存线程可能已在异常退栈期间完成，不能仅凭文件数判断阶段。
+- V3 首次派发需有 `phase=decode` 和 `target_hit=true`，例如首批被打断时 `attempts=[2]`、`batches=[]`。保留原目录和 `001-V3-retry`，核对重跑 `decode.status=PASS`、批次 `[2,1]`、三张 PNG 和 TOML。V1 的目标是 `sample`，预热不计。
+- `summary.passed` 只统计正常解码或重跑结果。漏按或错过目标会列入 `interrupt_missed` 并退出 1，即使重跑通过。选了提交时失败记录也会归档。`run.json` 的各长测条目保留 `interrupt_events` 和待复核的 `interrupt_pending`。旧记录缺少阶段时需人工核对，不改写原件。
+
+Gentoo 与 WSL2 共用同一 SSD 上的工作树时只应用一次补丁。切换系统后使用各自的 venv 和环境入口，按实际运行平台分别归档。日常按改动范围选测，涉及平台差异时再做双平台验证。
 
 ## 本地核对和提交
 

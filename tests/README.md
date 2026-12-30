@@ -29,7 +29,7 @@ zuban check --strict tests
 | 推理与编译 | 双模型采样、手动卸载、中断归档、编译档位、静态和动态形状、失败清理、微型 K2T 前向与参数释放 |
 | 显存与解码 | 驻留预算、共享存储、管线加载及派发前预检、分辨率和分片切换、K2T 选批、OOM 和 MIOpen 重试 |
 | K2T 算子 | 文本预计算、掩码和有效后缀、compact-gqa、FP8 GEMM、a32 与 aw64 的步幅和执行结果 |
-| 长测入口 | 用当前样例核对 CLI 覆盖，用模拟设备检查 W9、W10 的调度、判定和中断重跑 |
+| 长测入口 | 检查运行器菜单与补测计划，用当前样例核对 CLI 覆盖，用模拟设备检查 W9、W10 的调度、判定和中断重跑 |
 
 ```bash
 python -B -m unittest -v tests.test_runtime tests.test_k2t_config tests.test_session
@@ -37,7 +37,7 @@ python -B -m unittest -v tests.test_models tests.test_lora tests.test_lora_model
 python -B -m unittest -v tests.test_pipeline tests.test_compile tests.test_k2t
 python -B -m unittest -v tests.test_vram tests.test_preflight tests.test_k2t_vae
 python -B -m unittest -v tests.test_k2t_text tests.test_k2t_fp8 tests.test_k2t_a32 tests.test_k2t_aw64
-python -B -m unittest -v tests.test_longrun
+python -B -m unittest -v tests.test_longrun tests.test_runner
 ```
 
 `bash tests/test_env.sh` 另用临时 HOME 和模拟 SDK 检查两个 Bash 入口、缓存预览、隔离、清理和路径保护。
@@ -128,13 +128,17 @@ python -B -m tests.longrun.vae --cases V1 V3 --rounds 3
 - `3 LIMITED` 没有失败，但可用预算不足，至少一例按预算选择了更小批量。需空出显存后复验。
 - `1 FAIL` 批次异常、重试或 OOM。即使缩批后保存成功，也会报告这次回归。
 
-手动复现中断时运行以下命令。在 V1 正式采样、V3 阶段四各按一次 Ctrl-C。
+手动复现中断时运行以下命令。等 V1 正式采样、V3 VAE 解码各自的提示出现后立即按一次 Ctrl-C。
 本选项只处理每例派发期间的首次中断，在同一进程释放并重新加载管线，改用 `-retry` 子目录重跑。
-重跑时再次中断会退出。检查 `interrupted` 事件确认确实触发过中断。
+重跑时再次中断会退出。只有正式 `_sample` 或 `vae.decode` 调用内捕获的中断才分别命中 V1、V3。
+核对 `interrupted.target_hit`、原始目录和重跑的 `decode` 记录。缺少目标中断时
+`summary.interrupt_missed` 列出对应轮次和用例，退出码为 1。解码统计仍单独保留。
 
 ```bash
 python -B -m tests.longrun.vae --cases V1 V3 --retry-interrupt
 ```
+
+仅补 V3 并保留会话记录可用 `python -B run_test.py --tests interrupt --cases V3`。归档步骤见 [运行器说明](../run_test.md)。
 
 ### W10 · ZIT 与 K2T 切换
 

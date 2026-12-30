@@ -21,6 +21,8 @@ from tests.engine import (
 from tests.longrun import common
 from tests.longrun.common import MIB, record
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class Case:
@@ -42,6 +44,7 @@ CASES = {
     "V5": Case(1024, 8, 8, VaeDecodeOptions(tiling=True)),
     "V6": Case(1024, 3, 1, VaeDecodeOptions(parallel=False)),
 }
+INTERRUPT_PHASES = {"V1": "sample", "V3": "decode"}
 
 
 class MeasuredK2T(K2TPipeline):
@@ -59,10 +62,59 @@ class MeasuredK2T(K2TPipeline):
             k2t=cfg.k2t,
         )
 
+    def begin_attempt(self, target: str | None, retry: bool) -> None:
+        self.attempts: list[int] = []
+        self.batches: list[int] = []
+        self.phase = "prepare"
+        self.samples = 0
+        self.target = target
+        self.prompt_interrupt = not retry
+
+    def _sample(
+        self,
+        cfg: PipelineConfig,
+        prompt: tuple[torch.Tensor, torch.Tensor],
+        generator: torch.Generator | None,
+        *,
+        latent: bool,
+    ) -> torch.Tensor | Image.Image:
+        if generator is not None:
+            self.samples += 1
+        if generator is not None and self.target == "sample" and self.prompt_interrupt:
+            logger.info("V1 正式采样开始，现在按一次 Ctrl-C")
+            self.prompt_interrupt = False
+        try:
+            return super()._sample(cfg, prompt, generator, latent=latent)
+        except KeyboardInterrupt:
+            self.phase = "warmup" if generator is None else "sample"
+            raise
+
+    def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
+        if self.target != "decode":
+            return super()._decode_latents(latents, cfg)
+        # 仅在解码中断测试中观察真实调用。解包、后处理、同步和保存都不算命中。
+        vae = self.pipe.vae
+        decode = vae.decode
+
+        def observe(*args: Any, **kwargs: Any) -> Any:
+            if self.prompt_interrupt:
+                logger.info("V3 VAE 解码开始，现在按一次 Ctrl-C")
+                self.prompt_interrupt = False
+            try:
+                return decode(*args, **kwargs)
+            except KeyboardInterrupt:
+                self.phase = "decode"
+                raise
+
+        with patch.object(vae, "decode", new=observe):
+            return super()._decode_latents(latents, cfg)
+
     def _decode_batch(self, batch: list[LatentItem], cfg: PipelineConfig) -> list[Image.Image]:
+        self.phase = "batch"
         self.attempts.append(len(batch))
         images = super()._decode_batch(batch, cfg)
         self.batches.append(len(images))
+        self.phase = "save"
         return images
 
     def _vae_batch_size(
@@ -88,8 +140,7 @@ class MeasuredK2T(K2TPipeline):
     def _decode_and_save(
         self, cfg: PipelineConfig, options: VaeDecodeOptions, items: list[LatentItem]
     ) -> None:
-        self.attempts: list[int] = []
-        self.batches: list[int] = []
+        self.phase = "decode_setup"
         if self.pipe.vae.use_tiling != options.tiling or self.pipe.vae.use_slicing:
             raise RuntimeError("VAE 分片或切片设置不符")
         torch.cuda.synchronize()
@@ -100,6 +151,7 @@ class MeasuredK2T(K2TPipeline):
             self.usable = max(0, torch.cuda.mem_get_info()[0] - vram_reserve_bytes())
         try:
             super()._decode_and_save(cfg, options, items)
+            self.phase = "finish"
         finally:
             after = torch.cuda.memory_stats()
             self.retries = after["num_alloc_retries"] - before["num_alloc_retries"]
@@ -127,12 +179,15 @@ def run_case(
     label: str,
     case: Case,
     retry_interrupt: bool,
-) -> str:
+    target: str | None,
+) -> tuple[str, bool]:
     runtime = replace(template.runtime, vae=case.options)
     cfg = common.job(
         replace(template, width=case.width, height=1024, runtime=runtime), root / label, case.count
     )
+    hit = False
     for attempt in range(2):
+        engine.begin_attempt(target, retry=bool(attempt))
         cfg.outdir.mkdir()
         record(
             root,
@@ -148,9 +203,24 @@ def run_case(
             engine.dispatch_pipeline(cfg)
             break
         except KeyboardInterrupt:
-            record(root, "interrupted", case=cfg.outdir.name)
+            hit = not attempt and engine.phase == target
+            record(
+                root,
+                "interrupted",
+                case=cfg.outdir.name,
+                phase=engine.phase,
+                target=target,
+                target_hit=hit,
+                will_retry=retry_interrupt and not attempt,
+                samples_started=engine.samples,
+                attempts=engine.attempts,
+                batches=engine.batches,
+                png=sorted(p.name for p in cfg.outdir.glob("*.png")),
+                seconds=round(time.monotonic() - start, 3),
+            )
             if not retry_interrupt or attempt:
                 raise
+        logger.info("%s 已中断，重新加载后请勿再按 Ctrl-C", label)
         # 离开 except 后再清理，避免回溯持有旧权重。保留中断现场。
         engine.close()
         engine.load(cfg)
@@ -172,7 +242,7 @@ def run_case(
         retries=engine.retries,
         ooms=engine.ooms,
     )
-    return status
+    return status, hit
 
 
 def main() -> int:
@@ -196,25 +266,29 @@ def main() -> int:
         return 0
     if torch.version.hip is None:
         p.error("这组 VAE 批量基准针对 ROCm")
-    root = common.start("vae", args)
+    plan = [(f"{i:03}-{name}", name) for i in range(1, args.rounds + 1) for name in args.cases]
+    targets = {
+        label: INTERRUPT_PHASES[name]
+        for label, name in plan
+        if args.retry_interrupt and name in INTERRUPT_PHASES
+    }
+    root = common.start("vae", args, interrupt_targets=targets)
     engine = MeasuredK2T()
     results = []
+    missed = []
     try:
         engine.load(cfg)
-        for i in range(1, args.rounds + 1):
-            for name in args.cases:
-                results.append(
-                    run_case(
-                        engine,
-                        cfg,
-                        root,
-                        f"{i:03}-{name}",
-                        CASES[name],
-                        args.retry_interrupt,
-                    )
-                )
+        for label, name in plan:
+            target = targets.get(label)
+            status, hit = run_case(
+                engine, cfg, root, label, CASES[name], args.retry_interrupt, target
+            )
+            results.append(status)
+            if target and not hit:
+                missed.append(label)
+                logger.warning("%s 未在 %s 阶段中断，请单独补测", label, target)
     except Exception:
-        logging.getLogger(__name__).exception("VAE 长测失败")
+        logger.exception("VAE 长测失败")
         raise
     finally:
         engine.close()
@@ -224,8 +298,9 @@ def main() -> int:
         passed=results.count("PASS"),
         failed=results.count("FAIL"),
         limited=results.count("LIMITED"),
+        interrupt_missed=missed,
     )
-    return 1 if "FAIL" in results else 3 if "LIMITED" in results else 0
+    return 1 if missed or "FAIL" in results else 3 if "LIMITED" in results else 0
 
 
 if __name__ == "__main__":

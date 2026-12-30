@@ -131,14 +131,18 @@ class LongRunTests(PipelineCase):
         pipe._execution_device = "cpu"
         pipe.return_value = SimpleNamespace(images=torch.zeros(1, 1))
 
-        def decode(z: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
+        def unpack(z: torch.Tensor, height: int, width: int) -> torch.Tensor:
             pipe.image_processor.postprocess.return_value = [
-                Image.new("L", (cfg.width, cfg.height))
+                Image.new("L", (width, height))
             ] * len(z)
-            return z
+            return z.reshape(len(z), 1, 1, 1, 1)
 
+        pipe._unpack_latents.side_effect = unpack
+        pipe.vae.config.z_dim = 1
+        pipe.vae.config.latents_mean = [0.0]
+        pipe.vae.config.latents_std = [1.0]
+        pipe.vae.decode.return_value = (torch.zeros(1, 1, 1, 1, 1),)
         self.enterContext(patch("k2t.load_k2t_pipeline", return_value=pipe))
-        self.enterContext(patch.object(K2TPipeline, "_decode_latents", side_effect=decode))
         return pipe
 
     def test_vae_matrix(self) -> None:
@@ -194,7 +198,10 @@ class LongRunTests(PipelineCase):
             [("text_fusion", "txt_in")] * 2,
         )
         self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
-        self.assertEqual(self.events("interrupted")[0]["case"], "001-V1")
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["case"], event["phase"]), ("001-V1", "sample"))
+        self.assertEqual((event["samples_started"], event["attempts"]), (1, []))
+        self.assertTrue(event["target_hit"])
         self.assertEqual(self.events("decode")[0]["case"], "001-V1-retry")
         self.assertTrue((self.root / "001-V1" / "k2t.toml").exists())
 
@@ -216,13 +223,20 @@ class LongRunTests(PipelineCase):
 
     def test_interrupted_decode(self) -> None:
         pipe = self.vae_pipe()
-        attempts = self.fail_decode(2, KeyboardInterrupt)
+        decode = pipe.vae.decode
+        decode.side_effect = [decode.return_value, KeyboardInterrupt] + [decode.return_value] * 2
         args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
         with patch.object(sys, "argv", args):
             self.assertEqual(vae.main(), 0)
-        self.assertEqual(attempts, [2, 1, 2, 1])
+        self.assertIs(pipe.vae.decode, decode)
+        self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [2, 1, 2, 1])
+        pipe.vae.clear_cache.assert_called_once()
         self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
-        self.assertEqual([r["case"] for r in self.events("interrupted")], ["001-V3"])
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["case"], event["phase"]), ("001-V3", "decode"))
+        self.assertEqual((event["attempts"], event["batches"]), ([2, 1], [2]))
+        self.assertTrue(event["target_hit"])
+        self.assertEqual(self.events("summary")[0]["interrupt_missed"], [])
         (row,) = self.events("decode")
         self.assertEqual(
             (row["case"], row["attempts"], row["status"]), ("001-V3-retry", [2, 1], "PASS")
@@ -232,6 +246,63 @@ class LongRunTests(PipelineCase):
             sorted(p.name for p in (self.root / "001-V3").glob("*.png")),
             ["k2t-42-sample.png", "k2t-43-sample.png"],
         )
+        self.assertEqual(event["png"], ["k2t-42-sample.png", "k2t-43-sample.png"])
+
+    def test_late_interrupt_does_not_pass(self) -> None:
+        self.vae_pipe()
+        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
+        # 首次派发已完成保存，收尾时才收到中断。
+        dispatch = K2TPipeline.dispatch_pipeline
+
+        def late(engine: K2TPipeline, cfg: PipelineConfig) -> None:
+            dispatch(engine, cfg)
+            if cfg.outdir.name == "001-V3":
+                raise KeyboardInterrupt
+
+        with patch.object(sys, "argv", args), patch.object(K2TPipeline, "dispatch_pipeline", new=late):
+            self.assertEqual(vae.main(), 1)
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["phase"], event["batches"], len(event["png"])), ("finish", [2, 1], 3))
+        self.assertFalse(event["target_hit"])
+        self.assertEqual(self.events("decode")[0]["status"], "PASS")
+        self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V3"])
+
+    def test_warmup_and_missing_interrupts(self) -> None:
+        pipe = self.vae_pipe()
+        pipe.side_effect = [KeyboardInterrupt] + [pipe.return_value] * 9
+        args = ["vae", "--cases", "V1", "V3", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(vae.main(), 1)
+        (event,) = self.events("interrupted")
+        self.assertEqual(event["phase"], "warmup")
+        self.assertFalse(event["target_hit"])
+        self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V1", "001-V3"])
+
+    def test_interrupt_before_decode(self) -> None:
+        self.vae_pipe()
+        self.fail_decode(1, KeyboardInterrupt)
+        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(vae.main(), 1)
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["phase"], event["attempts"], event["batches"]), ("batch", [2], []))
+        self.assertFalse(event["target_hit"])
+        self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V3"])
+
+    def test_second_interrupt_aborts(self) -> None:
+        pipe = self.vae_pipe()
+        pipe.vae.decode.side_effect = KeyboardInterrupt
+        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args), self.assertRaises(KeyboardInterrupt):
+            vae.main()
+        first, second = self.events("interrupted")
+        self.assertEqual((first["case"], second["case"]), ("001-V3", "001-V3-retry"))
+        self.assertEqual((first["attempts"], second["attempts"]), ([2], [2]))
+        self.assertTrue(first["will_retry"])
+        self.assertFalse(second["will_retry"])
+        self.assertTrue(first["target_hit"])
+        self.assertFalse(second["target_hit"])
+        self.assertFalse(self.events("summary"))
 
     def test_vae_recovery_is_reported(self) -> None:
         self.vae_pipe()
