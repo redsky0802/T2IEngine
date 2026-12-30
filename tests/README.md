@@ -3,12 +3,14 @@
 在仓库根目录运行。普通单测只使用 CPU、小型本地模型和模拟设备，不下载权重。
 
 ```bash
+bash tests/test_env.sh
 python -B -m unittest discover -v
 python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 ```
 
 | 文件 | 覆盖范围 |
 | --- | --- |
+| `test_env.sh` | 两个 Bash 入口、临时 HOME、SDK 发现、缓存预览、隔离、清理与路径检查 |
 | `test_models.py`、`test_k2t.py`、`test_k2t_fp8.py` | 权重打包、回读、采样、FP8 和编译引用释放 |
 | `test_k2t_text.py` | 文本预计算、掩码与有效后缀、scaled-v2 BF16 和 FP8 的紧凑采样与 无掩码 GQA 参数、热身和多种子复用、LoRA 强度切换与中断恢复 |
 | `test_k2t_a32.py` | BF16 行距配置与归档、激活与权重步幅、动态图捕获、两种注意力下的 LoRA 采样 |

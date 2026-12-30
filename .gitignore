@@ -154,6 +154,13 @@ activemq-data/
 .envrc
 .venv
 env/
+!/env/
+/env/*
+!/env/*.sh
+!/env/env.sh.example
+!/env/README.md
+/env/env.sh
+/env/local.sh
 venv/
 ENV/
 env.bak/
