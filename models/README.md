@@ -131,8 +131,21 @@ BF16 a32 的冷启动额外开销从 36.36 s 降至 3.21 s，FP8 aw64 从 60.76 
 
 K2T `native` 适合反复使用少数分辨率。首次遇到新的图像序列长度时可能重新编译，
 回到已预热的形状时可复用原图。静态编译不保证采样更快。GEMM 精度和
-`ff.down` 行距不影响形状策略。独立的文本融合预计算仍用动态形状。
-`--compile none` 关闭编译，`extreme` 仍对完整主干使用 `reduce-overhead`，由 PyTorch 决定形状策略。
+`ff.down` 行距不影响形状策略。`--compile none` 关闭编译，`extreme` 仍对完整主干
+使用 `reduce-overhead`，由 PyTorch 决定形状策略。
+
+只有 `compact-gqa` 的 `default` 重复块向 Inductor 传入以下两项编译选项。
+
+- `test_configs.force_filter_reduction_configs=True` 限制归约候选。
+- `dynamic_scale_rblock=False` 禁止动态追加归约分块候选，输入序列仍可变长。
+
+选项随编译入口传递，首次调用和后续重编译均有效。逐点调优保持开启。升级 PyTorch 后
+请复核这两项私有选项。如果选项列表缺少任意一项，引擎会记录警告并沿用默认归约策略。
+无需全局设置归约环境变量。此策略降低选核波动，不能保证跨版本或设备逐位复现。
+
+升级后重启引擎即可，日常使用可保留 Inductor 和 Triton 磁盘缓存。需要独立冷启动对照时，
+在启动新进程前同时将 `TORCHINDUCTOR_CACHE_DIR` 和 `TRITON_CACHE_DIR` 指向空目录。
+记录代码版本、设备、PyTorch、ROCm、Triton、编译档位和是否复用缓存。
 
 ### scaled-v2 的下投影行距
 
@@ -187,10 +200,20 @@ TEXT 解码时主干仍在显卡上，ASYM 已卸载主干。NONE 计入全部�
 原始布尔 mask 和 RoPE 位置。融合结果缓存在 CPU，仅本次预热和全部 seed 共用。
 每次派发重新计算，切换开关时可复用管线。
 
-`--compile none` 直接执行文本融合。`default` 和 `extreme` 按主干的编译档位把
-`text_fusion` 和 `txt_in` 一起编译，避免预计算绕过编译入口而改变 BF16 舍入。
-首次预计算的耗时包含编译开销。后续任务复用编译入口，仍按当前提示词和 LoRA 强度计算。
-同一会话首次切换预计算开关时，主干接收的文本特征从 12 层变为 1 层或反向变化，
+`compact-gqa` 配合 `--compile default` 时，`text_fusion` 和 `txt_in` 在预计算阶段
+直接执行。仅 TextFusion 的两次 layerwise 和两次 refiner 注意力将 Q、K、V 转为
+FP32 并使用 MATH，输出在门控前转回原精度。线性层保留 BF16。layerwise 沿编码层
+计算，refiner 沿完整文本计算并保留布尔 mask。文本处理器在采样前恢复，
+主干仍用无掩码的自动 SDPA。
+
+P0.4a 用 1024×1024、seed 42 和同一条提示词做对照。BF16 a32 与 FP8 aw64 的
+完整投影和有效投影均与原版 SEQ 的 FP32 MATH 注意力参照逐位一致。相对编译文本，
+ASYM 每条提示词的热调度增加约 10～18 ms，文本阶段首次分配峰值增加约 322 MiB。
+这些结果只覆盖该样本的文本投影，最终 latent 仍可能随采样路径变化。
+
+`--compile none` 保留原始的直接执行路径。`native` 的 `default` 以及两种注意力的
+`extreme` 仍把 `text_fusion` 和 `txt_in` 一起编译，后续任务只复用编译入口。
+`native` 首次切换预计算开关时，主干接收的文本特征从 12 层变为 1 层或反向变化，
 可能触发一次主干重编译。
 
 - ASYM、TEXT 在编码器卸载后单独迁入文本融合权重，采样前迁回 CPU。

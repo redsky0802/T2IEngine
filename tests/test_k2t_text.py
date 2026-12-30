@@ -213,6 +213,69 @@ class K2TTextTests(unittest.TestCase):
         self.assertTrue(blocks)
         self.assertEqual([c.args[0] for c in compile_module.call_args_list], blocks)
 
+    @torch.no_grad()
+    def test_compact_block_text_math(self) -> None:
+        kernels = replace(self.cfg.k2t, attention="compact-gqa")
+        cfg = replace(self.cfg, k2t=kernels)
+        with patch.object(torch.nn.Module, "compile"):
+            self.engine.init_pipeline(
+                str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
+                precompute_text=True, k2t=kernels,
+            )
+        dit = self.engine.pipe.transformer
+        fusion, projection = dit.text_fusion, dit.txt_in
+        layers = [b.attn for b in (*fusion.layerwise_blocks, *fusion.refiner_blocks)]
+        original = [a.get_processor() for a in layers]
+        joint = dit.transformer_blocks[0].attn
+        processor = joint.get_processor()
+        embeds, mask = self.prompts[0][1]
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+
+        # 独立参照沿用 Diffusers 的处理器，只在 SDPA 边界转换精度。
+        def reference(query, key, value, **kwargs):
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                return sdpa(query.float(), key.float(), value.float(), **kwargs).to(query.dtype)
+
+        with patch.object(torch.nn.functional, "scaled_dot_product_attention", new=reference):
+            expected = projection(fusion(embeds, attention_mask=mask[:, None, None, :]))
+
+        prompts = self.prompts[:1]
+        with (
+            patch.object(torch, "compile") as compile_text,
+            patch.object(torch.nn.functional, "scaled_dot_product_attention", wraps=sdpa) as ops,
+            patch("models.k2t_attention.sdpa_kernel", wraps=torch.nn.attention.sdpa_kernel) as kernel,
+            self.engine._prepare_sampling(cfg, prompts),
+        ):
+            compile_text.assert_not_called()
+            self.assertIsNone(self.engine._compiled_text)
+            self.assertEqual([a.get_processor() for a in layers], original)
+            self.assertIsNot(joint.get_processor(), processor)
+            actual, valid = prompts[0][1]
+            self.assertTrue(valid.all())
+            self.assertEqual(actual.dtype, torch.bfloat16)
+            self.assertTrue(torch.equal(actual.squeeze(2), expected[:, mask[0]]))
+            self.assertEqual(ops.call_count, len(layers))
+            self.assertEqual(kernel.call_count, len(layers))
+            for i, op in enumerate(ops.call_args_list):
+                self.assertEqual(kernel.call_args_list[i].args, (torch.nn.attention.SDPBackend.MATH,))
+                self.assertEqual([x.dtype for x in op.args], [torch.float32] * 3)
+                if i < len(fusion.layerwise_blocks):
+                    self.assertIsNone(op.kwargs["attn_mask"])
+                else:
+                    self.assertTrue(torch.equal(op.kwargs["attn_mask"], mask[:, None, None, :]))
+        self.assertIs(joint.get_processor(), processor)
+
+        with (
+            patch.object(projection, "forward", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+            self.engine._prepare_sampling(cfg, self.prompts.copy()),
+        ):
+            self.fail("投影中断后不应进入采样")
+        self.assertEqual([a.get_processor() for a in layers], original)
+        self.assertIs(joint.get_processor(), processor)
+        self.assertIs(dit.text_fusion, fusion)
+        self.assertIs(dit.txt_in, projection)
+
     def test_text_compile_lifetime(self) -> None:
         for mode in CompileMode:
             with (
@@ -258,6 +321,33 @@ class K2TTextTests(unittest.TestCase):
         self.engine.close()
         gc.collect()
         self.assertTrue(all(ref() is None for ref in refs))
+
+    @unittest.skipUnless(os.getenv("T2I_TEST_INDUCTOR") == "1", "需显式启用 CPU Inductor")
+    def test_inductor_compact_blocks(self) -> None:
+        cfg = replace(
+            self.cfg, k2t=replace(self.cfg.k2t, attention="compact-gqa"), steps=2, seeds=[42]
+        )
+        self.engine.init_pipeline(
+            str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
+            precompute_text=True, k2t=cfg.k2t,
+        )
+        self.engine.pipe.set_progress_bar_config(disable=True)
+        prompts = self.prompts.copy()
+        prompts[1] = "b", (prompts[1][1][0], torch.ones(1, 6, dtype=torch.bool))
+
+        def sample() -> list[torch.Tensor]:
+            batch = prompts.copy()
+            with self.engine._prepare_sampling(cfg, batch):
+                self.assertEqual([m.shape[1] for _, (_, m) in batch], [4, 6])
+                return [z for _, _, z in self.engine._run_sampling(cfg, batch, True)]
+
+        with torch._dynamo.config.patch(specialize_float=True):
+            first, second = sample(), sample()
+        self.assertIsNone(self.engine._compiled_text)
+        self.assertEqual(len(first), 2)
+        for a, b in zip(first, second, strict=True):
+            self.assertTrue(torch.isfinite(a).all())
+            self.assertTrue(torch.equal(a, b))
 
     def test_projector_update(self) -> None:
         from torch._dynamo.testing import CompileCounter

@@ -250,6 +250,9 @@ class PipelineTests(PipelineCase):
                 kernels = replace(self.cfg.k2t, attention=attention, down_layout=layout)
                 with (
                     self.subTest(fp8=fp8, attention=attention),
+                    patch("torch._inductor.list_options", return_value=[
+                        "test_configs.force_filter_reduction_configs", "dynamic_scale_rblock"
+                    ]),
                     patch.object(engine, "_load_pipeline") as load,
                 ):
                     engine.init_pipeline(
@@ -260,13 +263,34 @@ class PipelineTests(PipelineCase):
                     if attention == "compact-gqa":
                         dit.compile.assert_not_called()
                         dit.compile_repeated_blocks.assert_called_once_with(
-                            mode="default", fullgraph=False, dynamic=True
+                            fullgraph=False, dynamic=True,
+                            options={
+                                "test_configs.force_filter_reduction_configs": True,
+                                "dynamic_scale_rblock": False,
+                            },
                         )
                     else:
                         dit.compile_repeated_blocks.assert_not_called()
                         dit.compile.assert_called_once_with(
                             mode="default", fullgraph=False, dynamic=False
                         )
+
+    def test_compact_missing_reduction_option(self) -> None:
+        engine = K2TPipeline()
+        self.addCleanup(engine.close)
+        with (
+            patch.object(engine, "_load_pipeline") as load,
+            patch("torch._inductor.list_options", return_value=["dynamic_scale_rblock"]),
+            self.assertLogs("k2t", level="WARNING") as logs,
+        ):
+            engine.init_pipeline(
+                "local", OffloadStrategy.ASYM, CompileMode.DEFAULT, precompute_text=True,
+                k2t=replace(self.cfg.k2t, attention="compact-gqa"),
+            )
+        self.assertIn("force_filter_reduction_configs", logs.output[0])
+        load.return_value.transformer.compile_repeated_blocks.assert_called_once_with(
+            mode="default", fullgraph=False, dynamic=True
+        )
 
     def test_compact_nondefault_compile_modes(self) -> None:
         engine = K2TPipeline()

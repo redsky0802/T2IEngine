@@ -1,17 +1,20 @@
-"""K2T 的单提示词紧凑 GQA。只在文本融合并剔除 PAD 后替换主干处理器。"""
+"""K2T 紧凑采样。先在完整文本上融合，再对有效文本和图像执行分组注意力。"""
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from itertools import chain
 from typing import Any, cast
 
 import torch
 from diffusers.models.embeddings import apply_rotary_emb
 from diffusers.models.transformers.transformer_krea2 import (
     Krea2Attention,
+    Krea2TextFusion,
     Krea2Transformer2DModel,
 )
 from torch import Tensor
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 # Diffusers 0.43 的实数 RoPE 分支接收 (cos, sin)，返回单个张量。
 _rotate = cast(Callable[..., Tensor], apply_rotary_emb)
@@ -35,6 +38,40 @@ def compact_prompt(projected: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
     return projected.index_select(1, rows), mask.index_select(1, rows)
 
 
+def _project(attn: Krea2Attention, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    q = attn.to_q(x).unflatten(-1, (attn.num_heads, attn.head_dim))
+    k = attn.to_k(x).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
+    v = attn.to_v(x).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
+    gate = attn.to_gate(x)
+    return attn.norm_q(q), attn.norm_k(k), v, gate
+
+
+class _TextMath:
+    """只提升 TextFusion 的 SDPA 精度，保留投影、归一化和门控的原始 dtype。"""
+
+    def __call__(
+        self,
+        attn: Krea2Attention,
+        hidden_states: Tensor,
+        attention_mask: Tensor | None = None,
+        image_rotary_emb: tuple[Tensor, Tensor] | None = None,
+    ) -> Tensor:
+        if image_rotary_emb is not None:
+            raise ValueError("TextFusion 不应带有图像 RoPE")
+        q, k, v, gate = _project(attn, hidden_states)
+        # layerwise 沿文本编码器的层轴计算，无 mask。refiner 保留完整的 key mask。
+        with sdpa_kernel(SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2).float(),
+                k.transpose(1, 2).float(),
+                v.transpose(1, 2).float(),
+                attn_mask=attention_mask,
+                enable_gqa=attn.num_heads != attn.num_kv_heads,
+            )
+        out = out.to(q.dtype).transpose(1, 2).flatten(2, 3)
+        return attn.to_out[0](out * torch.sigmoid(gate))
+
+
 class _CompactGQA:
     def __call__(
         self,
@@ -50,11 +87,7 @@ class _CompactGQA:
             or attention_mask.shape != (1, 1, 1, hidden_states.shape[1])
         ):
             raise ValueError("compact-gqa 不支持额外的注意力掩码")
-        q = attn.to_q(hidden_states).unflatten(-1, (attn.num_heads, attn.head_dim))
-        k = attn.to_k(hidden_states).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
-        v = attn.to_v(hidden_states).unflatten(-1, (attn.num_kv_heads, attn.head_dim))
-        gate = attn.to_gate(hidden_states)
-        q, k = attn.norm_q(q), attn.norm_k(k)
+        q, k, v, gate = _project(attn, hidden_states)
         if image_rotary_emb is not None:
             q = _rotate(q, image_rotary_emb, sequence_dim=1)
             k = _rotate(k, image_rotary_emb, sequence_dim=1)
@@ -66,12 +99,22 @@ class _CompactGQA:
         return attn.to_out[0](out.transpose(1, 2).flatten(2, 3) * torch.sigmoid(gate))
 
 
-@contextmanager
-def compact_attention(dit: Krea2Transformer2DModel) -> Iterator[None]:
-    """采样期间生效，正常退出或中断后均恢复原处理器。"""
+def text_math(fusion: Krea2TextFusion) -> AbstractContextManager[None]:
+    blocks = chain(fusion.layerwise_blocks, fusion.refiner_blocks)
+    return _processors((cast(Krea2Attention, b.attn) for b in blocks), _TextMath())
+
+
+def compact_attention(dit: Krea2Transformer2DModel) -> AbstractContextManager[None]:
     layers = (cast(Krea2Attention, b.attn) for b in dit.transformer_blocks)
+    return _processors(layers, _CompactGQA())
+
+
+@contextmanager
+def _processors(
+    layers: Iterable[Krea2Attention], processor: _TextMath | _CompactGQA
+) -> Iterator[None]:
+    """只替换当前阶段的处理器，正常退出或中断后均恢复。"""
     saved = [(attn, attn.get_processor()) for attn in layers]
-    processor = _CompactGQA()
     try:
         for attn, _ in saved:
             # Diffusers 0.43 的处理器联合类型尚未列出 Krea2。

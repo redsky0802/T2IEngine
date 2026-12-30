@@ -121,9 +121,25 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
 
     def _compile_transformer(self, options: _CompileOptions) -> None:
         if self._block_compile:
-            # 序列长度随有效文本变化。只编译重复块，保留各层参数和模块身份。
-            self.pipe.transformer.compile_repeated_blocks(**options)
-            logger.info("K2T 编译 | 动态重复块 | %d 层", len(self.pipe.transformer.transformer_blocks))
+            from torch._inductor import list_options
+
+            dit = self.pipe.transformer
+            # 限制归约候选并关闭追加 RBlock，减少重建时的测速差异。保留逐点调优。
+            # 绑定到各块，覆盖惰性编译和重编译，避免影响文本、VAE 和其他管线。
+            reduction = {
+                "test_configs.force_filter_reduction_configs": True,
+                "dynamic_scale_rblock": False,
+            }
+            missing = reduction.keys() - set(list_options())
+            if missing:
+                logger.warning("Inductor 缺少 %s，沿用默认归约策略", sorted(missing))
+                dit.compile_repeated_blocks(**options)
+            else:
+                # torch.compile 的 options 和 mode 互斥。这个分支只用于 default。
+                dit.compile_repeated_blocks(
+                    fullgraph=options["fullgraph"], dynamic=True, options=reduction
+                )
+            logger.info("K2T 编译 | 动态重复块 | %d 层", len(dit.transformer_blocks))
             return
 
         if self.compile_mode == CompileMode.DEFAULT:
@@ -150,20 +166,27 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
             from models.k2t_attention import compact_attention, compact_prompt
 
         fusion, projection = dit.text_fusion, dit.txt_in
-        # 单独调用子模块会绕过 DiT 的编译入口，改变 BF16 中间结果的舍入。
-        # 两个模块显式传入，只缓存编译入口，每次派发都按当前 LoRA 强度计算。
-        if self._compiled_text is None:
-            options = self._compile_options()
-            if options is not None:
-                self._compiled_text = torch.compile(_project_text, **options)
-        project = self._compiled_text or _project_text
+        if self._block_compile:
+            from models.k2t_attention import text_math
+
+            # 每次派发按当前 LoRA 强度计算一次。完整投影完成后才剔除 PAD。
+            project = _project_text
+            attention = text_math(fusion)
+        else:
+            # 其余路径沿用原编译档位，只缓存入口，不缓存投影值。
+            if self._compiled_text is None:
+                options = self._compile_options()
+                if options is not None:
+                    self._compiled_text = torch.compile(_project_text, **options)
+            project = self._compiled_text or _project_text
+            attention = nullcontext()
         # ASYM / TEXT 的相邻阶段已负责回收，避免多做两轮全量 GC。NONE 已在推理设备上。
         stage = (
             _resident(fusion, projection, collect=False)
             if self.strategy in (OffloadStrategy.ASYM, OffloadStrategy.TEXT)
             else nullcontext()
         )
-        with stage, torch.no_grad():
+        with stage, torch.no_grad(), attention:
             device = next(fusion.parameters()).device
             for i, (key, (embeds, mask)) in enumerate(prompts):
                 x = project(fusion, projection, embeds.to(device), mask.to(device))

@@ -20,9 +20,13 @@ python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 
 ### K2T 文本预计算的编译对照
 
-默认单测检查编译参数、按需编译和 LoRA 调权后的图复用。下列可选测试还会使用
-CPU Inductor 编译微型 scaled v2 模型，需要本地 C++ 工具链。它对照两条提示词在
-反复切换预计算开关后的最终 BF16 潜变量，逐位比较，并检查关闭管线后参数能否释放。
+默认单测检查编译范围、归约选项及缺失时的警告、按需编译和 LoRA 调权后的图复用。
+`compact-gqa` 的默认分块路径还会与独立的 FP32 MATH 文本投影对照，核对两类
+注意力的输入精度、掩码、有效行及中断时的处理器恢复。
+
+可选测试使用 CPU Inductor 编译微型 scaled-v2 模型，需要本地 C++ 工具链。
+`native` 反复切换预计算开关，逐位比较最终 BF16 潜变量，检查关闭管线后能否释放参数。
+`compact-gqa` 以两种有效文本长度重复派发，检查两次采样结果是否有限且相同。
 
 ```bash
 T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
