@@ -38,15 +38,13 @@ class CompactTests(unittest.TestCase):
         x = torch.randn(1, 12, 32)
         mask = torch.ones(1, 1, 1, 12, dtype=torch.bool)
         expected = layer(x, mask)
-        with (
-            patch("models.k2t_attention.sdpa_kernel", return_value=nullcontext()) as backend,
-            patch.object(
-                torch.nn.functional, "scaled_dot_product_attention",
-                wraps=torch.nn.functional.scaled_dot_product_attention,
-            ) as sdpa,
-        ):
+        with patch.object(
+            torch.nn.functional, "scaled_dot_product_attention",
+            wraps=torch.nn.functional.scaled_dot_product_attention,
+        ) as sdpa:
             actual = _CompactGQA()(layer, x, mask)
-        backend.assert_called_once_with(torch.nn.attention.SDPBackend.FLASH_ATTENTION)
+        sdpa.assert_called_once()
+        self.assertEqual(sdpa.call_args.kwargs, {"enable_gqa": True})
         self.assertEqual([arg.shape[1] for arg in sdpa.call_args.args], [4, 2, 2])
         torch.testing.assert_close(actual, expected)
         with self.assertRaises(ValueError):
@@ -138,16 +136,13 @@ class K2TTextTests(unittest.TestCase):
             self.assertEqual([p[0].shape[1] for _, p in prompts], [4, 6])
             for _, (_, mask) in prompts:
                 self.assertTrue(mask.all())
-            with (
-                patch("models.k2t_attention.sdpa_kernel", return_value=nullcontext()) as backend,
-                patch.object(
-                    torch.nn.functional, "scaled_dot_product_attention",
-                    wraps=torch.nn.functional.scaled_dot_product_attention,
-                ) as sdpa,
-            ):
+            with patch.object(
+                torch.nn.functional, "scaled_dot_product_attention",
+                wraps=torch.nn.functional.scaled_dot_product_attention,
+            ) as sdpa:
                 result = self.engine._run_sampling(cfg, prompts, True)
             self.assertEqual(len(result), 2)
-            self.assertEqual(backend.call_count, 6)
+            self.assertEqual(sdpa.call_count, 6)
             for call in sdpa.call_args_list:
                 self.assertTrue(call.kwargs["enable_gqa"])
                 self.assertIsNone(call.kwargs.get("attn_mask"))

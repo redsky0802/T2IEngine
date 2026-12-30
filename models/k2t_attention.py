@@ -1,4 +1,4 @@
-"""K2T 的单提示词 Flash GQA。只在文本融合并剔除 PAD 后替换主干处理器。"""
+"""K2T 的单提示词紧凑 GQA。只在文本融合并剔除 PAD 后替换主干处理器。"""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -12,7 +12,6 @@ from diffusers.models.transformers.transformer_krea2 import (
 )
 from torch import Tensor
 from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
 
 # Diffusers 0.43 的实数 RoPE 分支接收 (cos, sin)，返回单个张量。
 _rotate = cast(Callable[..., Tensor], apply_rotary_emb)
@@ -60,11 +59,10 @@ class _CompactGQA:
             q = _rotate(q, image_rotary_emb, sequence_dim=1)
             k = _rotate(k, image_rotary_emb, sequence_dim=1)
 
-        # 限定当前调用，避免影响文本融合和非 ASYM 路径中的 VAE。
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            out = F.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
-            )
+        # 删除 PAD 后无需联合 mask。保留分组头，让 SDPA 按设备和形状选择后端。
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
+        )
         return attn.to_out[0](out.transpose(1, 2).flatten(2, 3) * torch.sigmoid(gate))
 
 

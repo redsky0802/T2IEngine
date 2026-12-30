@@ -118,7 +118,6 @@ class A32Tests(unittest.TestCase):
         self.enterContext(patch("pipeline.check_vram", return_value=None))
         self.enterContext(patch("pipeline.vacuum_memory"))
         self.enterContext(patch("k2t._resident", return_value=nullcontext()))
-        self.enterContext(patch("models.k2t_attention.sdpa_kernel", return_value=nullcontext()))
         self.enterContext(patch("models.k2t_fp8.check_fp8_gemm", side_effect=AssertionError))
         engine = K2TPipeline()
         self.addCleanup(engine.close)

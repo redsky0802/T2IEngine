@@ -9,7 +9,7 @@ model_id = "~/ai/k2t-scaled-v2"
 gemm = "bf16"
 # 每次运行按提示词预计算文本融合，预热和各个 seed 共用。
 precompute_text = true
-# scaled-v2 的 bf16 和 fp8 均可选 compact-gqa，需要文本预计算和 Flash GQA。
+# scaled-v2 的 bf16 和 fp8 均可选 compact-gqa，需要文本预计算，SDPA 自动选择后端。
 # 原版仅支持 native。切换注意力后，同 seed 的画面可能变化。
 attention = "native"
 
