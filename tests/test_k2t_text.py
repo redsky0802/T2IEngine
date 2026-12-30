@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -27,9 +28,10 @@ from tests.engine import (
     ModelType,
     OffloadStrategy,
     PipelineConfig,
+    load_config,
     set_lora_weights,
 )
-from tests.tiny_models import tiny_k2t
+from tests.tiny_models import disable_progress, tiny_k2t
 
 
 class CompactTests(unittest.TestCase):
@@ -78,7 +80,8 @@ class K2TTextTests(unittest.TestCase):
         self.engine = K2TPipeline()
         self.addCleanup(self.engine.close)
         self.cfg = PipelineConfig(
-            model_type=ModelType.K2T, width=64, height=64, steps=8, precompute_text=True
+            model_type=ModelType.K2T, model_id=str(self.scaled), prefix="k2t",
+            width=64, height=64, steps=8, precompute_text=True,
         )
         # 模拟中间有 PAD 且末尾仍有有效文本。两条提示词同形状、同 mask，值不同。
         mask = torch.tensor([[True, True, False, False, True, True]])
@@ -160,7 +163,7 @@ class K2TTextTests(unittest.TestCase):
         for folder, fp8 in cases:
             with self.subTest(folder=folder, fp8=fp8):
                 self.engine.init_pipeline(str(folder), OffloadStrategy.ASYM, CompileMode.NONE)
-                self.engine.pipe.set_progress_bar_config(disable=True)
+                disable_progress(self.engine.pipe)
                 dit = self.engine.pipe.transformer
                 if fp8:
                     enable_fp8_gemm(dit)
@@ -184,7 +187,7 @@ class K2TTextTests(unittest.TestCase):
 
     def test_dispatch_resets_text(self) -> None:
         self.engine.init_pipeline(str(self.scaled), OffloadStrategy.TEXT, CompileMode.NONE)
-        self.engine.pipe.set_progress_bar_config(disable=True)
+        disable_progress(self.engine.pipe)
         dit = self.engine.pipe.transformer
         fusion, proj = dit.text_fusion, dit.txt_in
         cfg = replace(self.cfg, outdir=self.root, prompts={"a": "a"}, seeds=[42])
@@ -198,6 +201,9 @@ class K2TTextTests(unittest.TestCase):
             self.assertIs(dit.txt_in, proj)
             for mode in (True, False):
                 self.engine.dispatch_pipeline(replace(cfg, precompute_text=mode, prefix=str(mode)))
+                saved, ok = load_config(str(self.root / f"{mode}.toml"))
+                self.assertTrue(ok)
+                self.assertEqual((saved.model_id, saved.precompute_text), (str(self.scaled), mode))
             self.assertEqual(
                 (self.root / "True-42-a.png").read_bytes(),
                 (self.root / "False-42-a.png").read_bytes(),
@@ -238,7 +244,9 @@ class K2TTextTests(unittest.TestCase):
         sdpa = torch.nn.functional.scaled_dot_product_attention
 
         # 独立参照沿用 Diffusers 的处理器，只在 SDPA 边界转换精度。
-        def reference(query, key, value, **kwargs):
+        def reference(
+            query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: Any
+        ) -> torch.Tensor:
             with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
                 return sdpa(query.float(), key.float(), value.float(), **kwargs).to(query.dtype)
 
@@ -316,7 +324,7 @@ class K2TTextTests(unittest.TestCase):
     def test_inductor_precompute(self) -> None:
         # CompileCounter 只验证图捕获。真实 Inductor 才能覆盖 BF16 融合后的舍入差异。
         self.engine.init_pipeline(str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT)
-        self.engine.pipe.set_progress_bar_config(disable=True)
+        disable_progress(self.engine.pipe)
         refs = [weakref.ref(p) for p in self.engine.pipe.transformer.parameters()]
         self.cfg.seeds = [42]
         with torch._dynamo.config.patch(specialize_float=True):
@@ -346,7 +354,7 @@ class K2TTextTests(unittest.TestCase):
                     str(self.scaled), OffloadStrategy.ASYM, CompileMode.DEFAULT,
                     precompute_text=True, k2t=cfg.k2t, compile_scope=scope,
                 )
-                self.engine.pipe.set_progress_bar_config(disable=True)
+                disable_progress(self.engine.pipe)
                 results = []
                 for _ in range(2):
                     batch = prompts.copy()
@@ -379,7 +387,7 @@ class K2TTextTests(unittest.TestCase):
         spec = LoraSpec(str(path), 0.0)
         self.engine.init_pipeline(str(self.scaled), OffloadStrategy.TEXT, CompileMode.NONE, (spec,))
         pipe = self.engine.pipe
-        pipe.set_progress_bar_config(disable=True)
+        disable_progress(pipe)
         self.cfg.seeds = [42]
         a = self.samples(False)
         changed = replace(spec, weight=0.75)
@@ -398,7 +406,7 @@ class K2TTextTests(unittest.TestCase):
             self.engine.init_pipeline(
                 str(self.scaled), OffloadStrategy.TEXT, CompileMode.DEFAULT, (spec,)
             )
-            self.engine.pipe.set_progress_bar_config(disable=True)
+            disable_progress(self.engine.pipe)
             for adapter, expected in ((spec, a), (changed, b), (spec, a)):
                 set_lora_weights(self.engine.pipe, (adapter,), self.engine._lora_scales)
                 for ref, got in zip(expected, self.samples(True), strict=True):

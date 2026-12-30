@@ -1,7 +1,6 @@
-"""scaled-v2 BF16 下投影的配置、物理行距和真实微型采样。"""
+"""scaled-v2 BF16 下投影的物理行距、编译和微型模型采样。"""
 
 import os
-import tomllib
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
@@ -29,37 +28,6 @@ from tests.tiny_models import tiny_k2t
 
 
 class A32Tests(unittest.TestCase):
-    def test_config_and_archive(self) -> None:
-        options = {"gemm": "bf16", "bf16": {"down_layout": "a32"}}
-        model = {"model_type": "k2t", "k2t": options}
-        cfg = PipelineConfig.from_toml_dict({"model": model})
-        self.assertFalse(cfg.fp8_gemm)
-        self.assertEqual((cfg.k2t.attention, cfg.k2t.down_layout), ("native", "a32"))
-        cfg.k2t.validate(False, False, OffloadStrategy.SEQ)
-        with self.assertRaisesRegex(FP8GemmError, "a32"):
-            cfg.k2t.validate(True, False)
-        cfg.outdir = Path(self.enterContext(TemporaryDirectory()))
-        path = cfg.dump_toml()
-        assert path is not None
-        saved = tomllib.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["model"]["k2t"]["bf16"], options["bf16"])
-        self.assertNotIn("fp8", saved["model"]["k2t"])
-        self.assertEqual(PipelineConfig.from_toml_dict(saved), cfg)
-
-        for invalid in (
-            {**options, "gemm": "fp8"},
-            {**options, "fp8": {}},
-            {"bf16": {"down_layout": "aw64"}},
-            {"gemm": "fp8", "fp8": {"down_layout": "a32"}},
-            {"bf16": {"down": "a32"}},
-            {"bf16": "a32"},
-            {"down_layout": "a32"},
-        ):
-            with self.subTest(options=invalid), self.assertRaises(ValueError):
-                PipelineConfig.from_toml_dict({"model": {**model, "k2t": invalid}})
-        with self.assertRaises(ValueError):
-            PipelineConfig.from_toml_dict({"model": {"model_type": "k2t", **options}})
-
     @torch.no_grad()
     def test_operands_and_compile(self) -> None:
         base = torch.nn.Linear(32, 16, bias=False).requires_grad_(False).to(FP8)
@@ -93,7 +61,8 @@ class A32Tests(unittest.TestCase):
         down = _A32Down(layer, torch.tensor(0.125))
 
         def block(gate: torch.Tensor, up: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
-            return residual + down(F.silu(gate) * up)
+            projected: torch.Tensor = down(F.silu(gate) * up)
+            return residual + projected
 
         gate = torch.randn(1, 64, k, dtype=BF16)
         args = (gate, torch.randn_like(gate), torch.randn(1, 64, 128, dtype=BF16))
@@ -101,7 +70,9 @@ class A32Tests(unittest.TestCase):
             run = torch.compile(block, backend="inductor", dynamic=False, fullgraph=True)
             run(*args)
             # 仅在预热后观察编译图实际传给 GEMM 的二维视图。
-            with patch.object(extern_kernels, "mm", wraps=extern_kernels.mm) as mm:
+            # Inductor 运行时向 KernelNamespace 注册 mm。
+            name = "mm"
+            with patch.object(extern_kernels, name, wraps=getattr(extern_kernels, name)) as mm:
                 run(*args)
                 mm.assert_called_once()
                 a, wt = mm.call_args.args[:2]

@@ -8,18 +8,43 @@ python -B -m unittest discover -v
 python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
 ```
 
-| 文件 | 覆盖范围 |
+### 静态检查
+
+在已安装项目依赖和 Zuban 的环境中，从仓库根目录检查测试代码。Zuban 是可选开发工具。
+
+```bash
+zuban check tests
+zuban check --strict tests
+```
+
+## 按功能运行
+
+在仓库根目录执行下列任意一组。配置、会话和长测模板使用独立的临时目录。
+需要执行调度的用例再模拟显存和设备迁移。微型模型使用真实算子，实卡入口见下文。
+
+| 分组 | 主要检查 |
 | --- | --- |
-| `test_env.sh` | 两个 Bash 入口、临时 HOME、SDK 发现、缓存预览、隔离、清理与路径检查 |
-| `test_runtime.py` | 合并后的样例、未选模型时的交互、命令行覆盖、编译范围、复用和中断归档 |
-| `test_models.py`、`test_k2t.py`、`test_k2t_fp8.py` | 权重打包、回读、采样、FP8 和编译引用释放 |
-| `test_k2t_text.py` | 文本预计算、掩码与有效后缀、scaled-v2 BF16 和 FP8 的紧凑采样与 无掩码 GQA 参数、热身和多种子复用、LoRA 强度切换与中断恢复 |
-| `test_k2t_a32.py` | BF16 行距配置与归档、激活与权重步幅、动态图捕获、两种注意力下的 LoRA 采样 |
-| `test_k2t_aw64.py` | 下投影行距、量化输出、LoRA、显存计数、反复迁移与中断 |
-| `test_lora.py`、`test_lora_models.py` | 配置、校验、会话复用、PEFT 和强度更新 |
-| `test_pipeline.py`、`test_vram.py` | 卸载、编译、管线生命周期、归档和显存准入 |
-| `test_k2t_vae.py` | 解码预算、缩批上限、异常传播和缓存清理 |
-| `test_longrun.py` | 用模拟设备验证下面两个入口的调度和判定 |
+| 配置与会话 | 当前样例、运行默认值、CLI 和交互覆盖、K2T 内核组合、任务归档回读、管线复用与切换 |
+| 模型与 LoRA | ZIT BF16、K2T scaled-v2、打包器的 `--mixed` 转换、适配器校验、PEFT 注入和调权 |
+| 推理与编译 | 双模型采样、手动卸载、中断归档、编译档位、静态和动态形状、失败清理、微型 K2T 前向与参数释放 |
+| 显存与解码 | 驻留预算、共享存储、管线加载及派发前预检、分辨率和分片切换、K2T 选批、OOM 和 MIOpen 重试 |
+| K2T 算子 | 文本预计算、掩码和有效后缀、compact-gqa、FP8 GEMM、a32 与 aw64 的步幅和执行结果 |
+| 长测入口 | 用当前样例核对 CLI 覆盖，用模拟设备检查 W9、W10 的调度、判定和中断重跑 |
+
+```bash
+python -B -m unittest -v tests.test_runtime tests.test_k2t_config tests.test_session
+python -B -m unittest -v tests.test_models tests.test_lora tests.test_lora_models
+python -B -m unittest -v tests.test_pipeline tests.test_compile tests.test_k2t
+python -B -m unittest -v tests.test_vram tests.test_preflight tests.test_k2t_vae
+python -B -m unittest -v tests.test_k2t_text tests.test_k2t_fp8 tests.test_k2t_a32 tests.test_k2t_aw64
+python -B -m unittest -v tests.test_longrun
+```
+
+`bash tests/test_env.sh` 另用临时 HOME 和模拟 SDK 检查两个 Bash 入口、缓存预览、隔离、清理和路径保护。
+默认 Python 测试不执行下列三项 CPU Inductor 编译及一项 aw64 实卡往返。
+若 PyTorch 缺少 `F.scaled_mm` 或 Diffusers 禁用动态代码，对应测试会另外跳过。
+
+## 可选编译和设备测试
 
 ### K2T 文本预计算的编译对照
 

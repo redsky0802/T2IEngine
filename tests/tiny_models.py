@@ -1,7 +1,7 @@
 """供打包、管线、LoRA 和 FP8 测试共用的本地微型模型。"""
 
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from diffusers.models.autoencoders.autoencoder_kl_qwenimage import (
     AutoencoderKLQwenImage,
@@ -15,6 +15,15 @@ from transformers.models.auto.tokenization_auto import AutoTokenizer
 from transformers.models.qwen2.tokenization_qwen2 import Qwen2Tokenizer
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
+
+
+class _ProgressConfig(Protocol):
+    def set_progress_bar_config(self, *, disable: bool) -> None: ...
+
+
+def disable_progress(pipe: _ProgressConfig) -> None:
+    """静默运行微型管线，保留 Diffusers 的正常采样流程。"""
+    pipe.set_progress_bar_config(disable=True)
 
 
 def tokenizer() -> AutoTokenizer:

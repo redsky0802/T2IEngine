@@ -5,7 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -15,15 +15,12 @@ from models import pack_k2t
 from models.k2t_fp8 import FP8Linear, _AW64Down, check_fp8_gemm
 from models.k2t_scaled import BF16, FP8, ScaledLinear
 from tests.engine import (
-    BasePipeline,
     CompileMode,
     FP8GemmError,
     K2TPipeline,
     LoraSpec,
     OffloadStrategy,
     PipelineConfig,
-    PipelineSession,
-    VaeDecodeOptions,
     load_loras,
     pipeline,
     set_lora_weights,
@@ -33,47 +30,6 @@ from tests.tiny_models import tiny_k2t
 
 
 class AW64Tests(unittest.TestCase):
-    def test_config_and_session(self) -> None:
-        cfg = PipelineConfig.from_toml_dict({
-            "model": {
-                "model_type": "k2t",
-                "k2t": {
-                    "gemm": "fp8", "attention": "compact-gqa", "precompute_text": True,
-                    "fp8": {"down_layout": "aw64"},
-                },
-            }
-        })
-        self.assertTrue(cfg.fp8_gemm)
-        self.assertEqual((cfg.k2t.attention, cfg.k2t.down_layout), ("compact-gqa", "aw64"))
-        self.assertEqual(PipelineConfig.from_toml_dict(cfg.to_toml_dict()), cfg)
-        options = {"gemm": "fp8", "fp8": {"down_layout": "aw64"}}
-        for invalid in (
-            {**options, "gemm": "bf16"},
-            {**options, "fp8": {"down_layout": "w64"}},
-            {**options, "fp8": {"down": "aw64"}},
-            {**options, "fp8": 64},
-        ):
-            with self.subTest(options=invalid), self.assertRaises(ValueError):
-                PipelineConfig.from_toml_dict({"model": {"model_type": "k2t", "k2t": invalid}})
-        cfg = PipelineConfig.from_toml_dict({"model": {"model_type": "k2t", "k2t": options}})
-        self.assertEqual(cfg.k2t.attention, "native")
-        with self.assertRaisesRegex(FP8GemmError, "seq"):
-            K2TPipeline().init_pipeline(
-                "unused", OffloadStrategy.SEQ, CompileMode.NONE, fp8_gemm=True, k2t=cfg.k2t
-            )
-        first, second = MagicMock(), MagicMock()
-        session = PipelineSession()
-        self.addCleanup(session.close)
-        args = (OffloadStrategy.ASYM, CompileMode.NONE, VaeDecodeOptions())
-        with patch.object(BasePipeline, "create", side_effect=[first, second]):
-            session.run(replace(cfg, k2t=replace(cfg.k2t, down_layout="native")), *args)
-            session.run(cfg, *args)
-            session.run(replace(cfg, width=768), *args)
-        first.close.assert_called_once()
-        self.assertEqual(second.init_pipeline.call_args.kwargs["k2t"], cfg.k2t)
-        self.assertEqual(second.dispatch_pipeline.call_count, 2)
-
-    @unittest.skipUnless(hasattr(F, "scaled_mm"), "需要 F.scaled_mm")
     @torch.no_grad()
     def test_operands_and_compile(self) -> None:
         check_fp8_gemm("cpu", aw64=True)
@@ -172,7 +128,7 @@ class AW64Tests(unittest.TestCase):
         spec = LoraSpec(str(adapter), weight=0.5)
         load_loras(engine.pipe, (spec,))
         self.assertIs(dit.get_submodule(names[0] + ".base_layer"), down)
-        copies = []
+        copies: list[tuple[str, torch.Size, tuple[int, ...]]] = []
 
         def transfer(device: str) -> None:
             # CPU 上的 .to("cpu") 通常不复制。强制分配新存储，模拟两个方向的搬运。

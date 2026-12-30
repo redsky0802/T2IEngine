@@ -32,7 +32,7 @@ try:
     )
     from main import PipelineSession, main
     from pipeline import LatentItem
-    from utils import lock_glibc_allocator, vram_reserve_bytes
+    from utils import lock_glibc_allocator, save_image_task, vram_reserve_bytes
     from zit import ZitPipeline
 finally:
     sys.path.pop(0)
@@ -50,10 +50,10 @@ __all__ = [
     "ModelType",
     "OffloadStrategy",
     "PipelineConfig",
+    "PipelineSession",
     "RuntimeConfigError",
     "RuntimeOptions",
     "RuntimeOverrides",
-    "PipelineSession",
     "VaeDecodeOptions",
     "ZitPipeline",
     "load_config",
@@ -61,6 +61,7 @@ __all__ = [
     "lock_glibc_allocator",
     "main",
     "pipeline",
+    "save_image_task",
     "set_lora_weights",
     "verify_loras",
     "vram",

@@ -8,17 +8,17 @@ from PIL import Image
 from tests.engine import (
     CompileMode,
     K2TPipeline,
-    ModelType,
     OffloadStrategy,
     VaeDecodeOptions,
     pipeline,
+    save_image_task,
 )
 from tests.pipeline_case import PipelineCase
 
 
 class K2TVaeTests(PipelineCase):
     def k2t_model(self) -> tuple[K2TPipeline, MagicMock]:
-        self.cfg.model_type, self.cfg.prefix = ModelType.K2T, "k2t"
+        self.cfg = self.k2t_config()
         engine, pipe = K2TPipeline(), MagicMock()
         pipe.vae_scale_factor, pipe.patch_size = 8, 2
         pipe.vae.dtype = torch.bfloat16
@@ -92,7 +92,7 @@ class K2TVaeTests(PipelineCase):
         pipe.vae.decode.side_effect = decode
         with (
             patch.object(engine, "_vae_batch_size", return_value=4) as budget,
-            patch.object(pipeline, "save_image_task", wraps=pipeline.save_image_task) as save,
+            patch.object(pipeline, "save_image_task", wraps=save_image_task) as save,
             self.assertLogs("pipeline", "WARNING"),
         ):
             engine._decode_and_save(self.cfg, VaeDecodeOptions(), items)

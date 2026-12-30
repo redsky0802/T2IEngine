@@ -118,7 +118,7 @@ class LoraTests(unittest.TestCase):
             self.assertEqual(load.call_count, 6)
 
     def test_order_and_cleanup(self) -> None:
-        cfg = PipelineConfig(loras=(LoraSpec(str(self.a)),), outdir=self.root)
+        cfg = PipelineConfig(model_id="local", loras=(LoraSpec(str(self.a)),), outdir=self.root)
         pipe = MagicMock()
         steps = MagicMock()
         steps.preflight.return_value = None
@@ -158,7 +158,9 @@ class LoraTests(unittest.TestCase):
             self.assertEqual(load.call_count, 2)
 
     def test_partial_load_discarded(self) -> None:
-        cfg = PipelineConfig(loras=(LoraSpec(str(self.a)), LoraSpec(str(self.b))), outdir=self.root)
+        cfg = PipelineConfig(
+            model_id="local", loras=(LoraSpec(str(self.a)), LoraSpec(str(self.b))), outdir=self.root
+        )
         with (
             patch.object(
                 ZitPipeline, "_load_pipeline", side_effect=[MagicMock(), MagicMock()]

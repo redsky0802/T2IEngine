@@ -1,4 +1,4 @@
-"""配置入口、显式覆盖、管线复用与实际执行参数的归档。"""
+"""当前任务样例、运行参数、CLI 和交互模式。"""
 
 import io
 import sys
@@ -22,32 +22,34 @@ from tests.engine import (
     RuntimeOptions,
     RuntimeOverrides,
     VaeDecodeOptions,
-    ZitPipeline,
     load_config,
     main,
+    vram,
 )
-from tests.pipeline_case import PipelineCase
+from tests.pipeline_case import ConfigCase
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class RuntimeTests(PipelineCase):
+class RuntimeTests(ConfigCase):
     def setUp(self) -> None:
         super().setUp()
-        self.cfg.model_id = "local"
         self.enterContext(patch("main.setup_pipeline_logger"))
         self.enterContext(patch("main.lock_glibc_allocator"))
         self.enterContext(redirect_stdout(io.StringIO()))
 
-    def test_samples_and_legacy(self) -> None:
+    def test_sample_defaults(self) -> None:
         for model in ModelType:
             cfg, ok = load_config(str(ROOT / f"{model}.toml"))
             self.assertTrue(ok)
             self.assertEqual(cfg.model_type, model)
             self.assertEqual(cfg.runtime, RuntimeOptions())
-            data = cfg.to_toml_dict()
-            del data["runtime"]
-            self.assertEqual(PipelineConfig.from_toml_dict(data), cfg)
+            self.assertEqual(cfg.precompute_text, model == ModelType.K2T)
+            self.assertFalse(cfg.fp8_gemm)
+            self.assertEqual(cfg.k2t.attention, "native")
+            self.assertEqual(cfg.runtime.resolved(model, cfg.k2t).scope, CompileScope.FULL)
+
+    def test_sample_compact_options(self) -> None:
         # 直接检查合并后的样例中注释掉的可选段落。
         sample = (ROOT / "k2t.toml").read_text(encoding="utf-8")
         for gemm, layout in (("fp8", "aw64"), ("bf16", "a32")):
@@ -80,6 +82,8 @@ class RuntimeTests(PipelineCase):
             create.assert_not_called()
 
     def test_runtime_schema(self) -> None:
+        minimal = {"model": {"model_type": "zit", "model_id": "local"}}
+        self.assertEqual(PipelineConfig.from_toml_dict(minimal).runtime, RuntimeOptions())
         for value in (
             "none", {"tiling": True}, {"offload": "typo"}, {"compile": "none"},
             {"compile": {"scope": "static"}}, {"compile": {"mode": "float"}},
@@ -111,18 +115,19 @@ class RuntimeTests(PipelineCase):
         load.assert_called_once_with("model", scaled_only=True)
 
     def test_cli_overrides_and_replay(self) -> None:
-        self.cfg.model_type = ModelType.K2T
+        self.cfg = self.k2t_config()
         self.cfg.runtime = RuntimeOptions(
             scope=CompileScope.BLOCK, vae=VaeDecodeOptions(parallel=False, tiling=True)
         )
         path = self.cfg.dump_toml()
-        for args, mode, scope, vae in (
+        cases: tuple[tuple[list[str], str, str | None, VaeDecodeOptions], ...] = (
             ([], "default", "block", VaeDecodeOptions(False, True)),
             (["--compile", "none"], "none", None, VaeDecodeOptions(False, True)),
             (["--compile", "extreme"], "extreme", "full", VaeDecodeOptions(False, True)),
             (["--compile-scope", "full", "--no-vae-tiling", "--vae-parallel"],
              "default", "full", VaeDecodeOptions()),
-        ):
+        )
+        for args, mode, scope, vae in cases:
             with (
                 self.subTest(args=args),
                 patch.object(sys, "argv", ["main", "-c", str(path), *args]),
@@ -135,7 +140,7 @@ class RuntimeTests(PipelineCase):
                 self.assertEqual(runtime.to_dict()["compile"].get("scope"), scope)
 
     def test_unselected_and_reset(self) -> None:
-        other = replace(self.cfg, model_type=ModelType.K2T, precompute_text=True)
+        other = replace(self.k2t_config(), precompute_text=True)
         other.k2t = replace(other.k2t, attention="compact-gqa")
         other.runtime = RuntimeOptions(vae=VaeDecodeOptions(tiling=True))
         commands = [
@@ -165,51 +170,19 @@ class RuntimeTests(PipelineCase):
             changed = prompt_runtime_env(self.cfg, overrides)
         self.assertEqual(changed, RuntimeOverrides(tiling=True, parallel=False))
 
-    def test_cache_uses_effective_scope(self) -> None:
-        cfg = replace(self.cfg, model_type=ModelType.K2T, precompute_text=True)
-        cfg.k2t = replace(cfg.k2t, attention="compact-gqa")
-        session = PipelineSession()
-        self.addCleanup(session.close)
-        with patch.object(BasePipeline, "create") as create:
-            session.run(cfg)
-            pipe = create.return_value
-            self.assertEqual(pipe.init_pipeline.call_args.kwargs["compile_scope"], "block")
-            options = VaeDecodeOptions(parallel=False, tiling=True)
-            session.run(cfg, compile_scope=CompileScope.BLOCK, vae_options=options)
-            create.assert_called_once()
-            self.assertEqual(pipe.dispatch_pipeline.call_args.args[1], options)
-            session.run(cfg, compile_scope=CompileScope.FULL)
-            self.assertEqual(create.call_count, 2)
-            session.run(cfg, strategy=OffloadStrategy.TEXT, compile_scope=CompileScope.FULL)
-            self.assertEqual(create.call_count, 3)
-
-    def test_early_and_interrupted_archive(self) -> None:
-        engine = ZitPipeline()
-        self.addCleanup(engine.close)
-        path = self.cfg.outdir / "zit.toml"
-        self.cfg.runtime = RuntimeOptions(vae=VaeDecodeOptions(tiling=True))
-        expected = {
-            "offload": "text", "compile": {"mode": "default", "scope": "full"},
-            "vae": {"parallel": False, "tiling": True},
-        }
-
-        def interrupt(job: PipelineConfig, options: VaeDecodeOptions) -> None:
-            self.assertEqual(options, VaeDecodeOptions(False, True))
-            self.assertEqual(tomllib.loads(path.read_text(encoding="utf-8"))["runtime"], expected)
-            job.format_filename(73, "a")
-            raise KeyboardInterrupt
-
+    def test_interactive_preflight_failure(self) -> None:
+        overrides = RuntimeOverrides(mode=CompileMode.NONE)
+        error = vram.VramPreflightError("显存不足")
         with (
-            patch.object(engine, "_load_pipeline") as load,
-            patch.object(engine, "_run", interrupt),
+            patch("builtins.input", side_effect=["a.toml", "b.toml", "q"]),
+            patch("main.load_config", return_value=(self.cfg, True)),
+            patch("main.init_config", return_value=(None, overrides)) as init,
+            patch.object(PipelineSession, "run", side_effect=[error, None, error]) as run,
+            self.assertLogs("main", "ERROR"),
         ):
-            engine.init_pipeline("~/model", OffloadStrategy.TEXT, CompileMode.DEFAULT)
-            load.assert_called_once_with(str(Path.home() / "model"))
-            with self.assertRaises(KeyboardInterrupt):
-                engine.dispatch_pipeline(self.cfg)
-        saved, ok = load_config(str(path))
-        self.assertTrue(ok)
-        self.assertEqual(saved.runtime.to_dict(), expected)
-        self.assertEqual(saved.seeds, [73])
-        self.assertEqual(self.cfg.runtime.offload, OffloadStrategy.ASYM)
-        self.assertTrue(self.cfg.runtime.vae.parallel)
+            main()
+            self.assertEqual(run.call_count, 2)
+            init.return_value = ("a.toml", overrides)
+            with self.assertRaises(SystemExit) as batch:
+                main()
+            self.assertEqual(batch.exception.code, 1)

@@ -22,7 +22,7 @@ from tests.engine import (
     OffloadStrategy,
     PipelineConfig,
 )
-from tests.tiny_models import tiny_k2t
+from tests.tiny_models import disable_progress, tiny_k2t
 
 
 class K2TTests(unittest.TestCase):
@@ -53,7 +53,9 @@ class K2TTests(unittest.TestCase):
                 else:
                     vae.disable_tiling()
                 batch = engine._decode_latents(z, cfg)
-                singles = torch.cat([engine._decode_latents(x, cfg) for x in z.split(1)])
+                singles = torch.cat([
+                    engine._decode_latents(z[i : i + 1], cfg) for i in range(z.shape[0])
+                ])
                 self.assertEqual(batch.shape, (2, 3, 64, 528))
                 self.assertLess((batch - singles).abs().float().mean().item(), 0.01)
 
@@ -115,7 +117,7 @@ class K2TTests(unittest.TestCase):
                 engine = K2TPipeline()
                 engine.init_pipeline(cfg.model_id, OffloadStrategy.ASYM, CompileMode.NONE)
                 pipe = engine.pipe
-                pipe.set_progress_bar_config(disable=True)
+                disable_progress(pipe)
                 self.assertIs(type(pipe.transformer), cls)
                 self.assertTrue(pipe.config["is_distilled"])
                 text = "a" * 40

@@ -5,6 +5,7 @@ import json
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ from PIL import Image
 
 from tests.engine import (
     CompileMode,
+    CompileScope,
     K2TPipeline,
     LatentItem,
     ModelType,
@@ -23,7 +25,68 @@ from tests.engine import (
     ZitPipeline,
 )
 from tests.longrun import common, switch, vae
-from tests.pipeline_case import PipelineCase
+from tests.pipeline_case import ConfigCase, PipelineCase
+
+
+class TemplateTests(ConfigCase):
+    def test_sample_templates_and_overrides(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        parser = common.parser("test", rounds=1)
+        for model in ModelType:
+            with self.subTest(model=model):
+                path = root / f"{model}.toml"
+                default = common.template(path, model)
+                self.assertEqual(default.precompute_text, model == ModelType.K2T)
+                self.assertEqual(default.runtime.scope, CompileScope.FULL)
+                args = parser.parse_args(["--compile-scope", "block"])
+                cfg = common.template(path, model, args)
+                scope = CompileScope.BLOCK if model == ModelType.K2T else CompileScope.FULL
+                self.assertEqual(cfg.runtime.scope, scope)
+                self.assertEqual(cfg.runtime.offload, OffloadStrategy.ASYM)
+                args = parser.parse_args(["--compile", "none"])
+                eager = common.template(path, model, args)
+                self.assertEqual(eager.runtime.to_dict()["compile"], {"mode": "none"})
+
+    def test_template_and_output(self) -> None:
+        path = self.cfg.outdir / "custom.toml"
+        path.write_text(
+            """[model]
+model_type = "k2t"
+model_id = "test"
+[model.k2t]
+gemm = "fp8"
+[generation]
+seeds = [81]
+steps = 6
+prefix = "daily"
+[prompts]
+test = "a {red,blue} tram"
+""",
+            encoding="utf-8",
+        )
+        original = path.read_bytes()
+        with self.assertRaises(ValueError):
+            common.template(path, ModelType.ZIT)
+        source = common.template(path, ModelType.K2T)
+        cfg = common.job(source, self.cfg.outdir / "run", 2)
+        self.assertTrue(cfg.fp8_gemm)
+        self.assertFalse(cfg.precompute_text)
+        self.assertEqual(
+            (cfg.prompts, cfg.steps, cfg.seeds), ({"sample": "a red tram"}, 6, [81, 82])
+        )
+        self.assertEqual(source.seeds, [81])
+        self.assertEqual(path.read_bytes(), original)
+        cfg.outdir.mkdir()
+        cfg.dump_toml()
+        with self.assertRaisesRegex(ValueError, "图片清单"):
+            common.verify(cfg)
+        for seed in cfg.seeds:
+            Image.new("RGB", (64, 64)).save(cfg.outdir / f"k2t-{seed}-sample.png")
+        with self.assertRaisesRegex(ValueError, "尺寸"):
+            common.verify(cfg)
+        cfg.width = cfg.height = 64
+        with self.assertRaisesRegex(ValueError, "generation"):
+            common.verify(cfg)
 
 
 class LongRunTests(PipelineCase):
@@ -56,45 +119,6 @@ class LongRunTests(PipelineCase):
         path = self.root / "results.jsonl"
         rows = (json.loads(line) for line in path.read_text(encoding="utf-8").splitlines())
         return [row for row in rows if row["event"] == event]
-
-    def test_template_and_output(self) -> None:
-        path = self.root / "custom.toml"
-        path.write_text(
-            """[model]
-model_type = "k2t"
-model_id = "test"
-fp8_gemm = true
-[generation]
-seeds = [81]
-steps = 6
-prefix = "daily"
-[prompts]
-test = "a {red,blue} tram"
-""",
-            encoding="utf-8",
-        )
-        original = path.read_bytes()
-        with self.assertRaises(ValueError):
-            common.template(path, ModelType.ZIT)
-        source = common.template(path, ModelType.K2T)
-        cfg = common.job(source, self.root / "run", 2)
-        self.assertTrue(cfg.fp8_gemm)
-        self.assertEqual(
-            (cfg.prompts, cfg.steps, cfg.seeds), ({"sample": "a red tram"}, 6, [81, 82])
-        )
-        self.assertEqual(source.seeds, [81])
-        self.assertEqual(path.read_bytes(), original)
-        cfg.outdir.mkdir()
-        cfg.dump_toml()
-        with self.assertRaisesRegex(ValueError, "图片清单"):
-            common.verify(cfg)
-        for seed in cfg.seeds:
-            Image.new("RGB", (64, 64)).save(cfg.outdir / f"k2t-{seed}-sample.png")
-        with self.assertRaisesRegex(ValueError, "尺寸"):
-            common.verify(cfg)
-        cfg.width = cfg.height = 64
-        with self.assertRaisesRegex(ValueError, "generation"):
-            common.verify(cfg)
 
     def vae_pipe(self) -> MagicMock:
         pipe = MagicMock()
@@ -152,7 +176,9 @@ test = "a {red,blue} tram"
     def test_interrupted_case(self) -> None:
         pipe = self.vae_pipe()
         (self.root / "k2t.toml").write_text(
-            '[model]\nmodel_type = "k2t"\nmodel_id = "test"\nprecompute_text = true\n', encoding="utf-8"
+            '[model]\nmodel_type = "k2t"\nmodel_id = "test"\n'
+            '[model.k2t]\nprecompute_text = true\n',
+            encoding="utf-8",
         )
         # 首次预热后中断采样。再次运行必须重新加载，且保留第一次归档。
         pipe.side_effect = [pipe.return_value, KeyboardInterrupt] + [pipe.return_value] * 5
