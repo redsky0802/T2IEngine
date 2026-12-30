@@ -211,6 +211,18 @@ class ModelTests(unittest.TestCase):
                     load_dit.assert_not_called()
                     load_pipe.assert_not_called()
 
+    def test_k2t_reject_invalid_transformer_config(self) -> None:
+        tiny_k2t(self.root)
+        path = self.root / "transformer/config.json"
+        for raw in ("null", "[]", '"Krea2Transformer2DModel"', '{"_class_name": 1}'):
+            with self.subTest(raw=raw):
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "原版 Diffusers 目录"):
+                    load_k2t_pipeline(self.root)
+                with self.assertRaisesRegex(ValueError, "原版 Diffusers 目录"):
+                    pack_k2t.pack(self.root, self.out, None, write=True, stats=False)
+                self.assertFalse(self.out.exists())
+
     def test_k2t_repository_loader(self) -> None:
         tiny_k2t(self.root)
         with patch(

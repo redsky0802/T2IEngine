@@ -20,6 +20,7 @@ def original_transformer_config(root: Path, index: dict[str, Any]) -> dict[str, 
         index.get("is_distilled", True) is not True
         or index.get("patch_size", 2) != 2
         or index["transformer"] != ["diffusers", "Krea2Transformer2DModel"]
+        or not isinstance(config, dict)
         or config.get("_class_name") != "Krea2Transformer2DModel"
     ):
         raise ValueError("需要 Krea-2-Turbo 原版 Diffusers 目录")

@@ -170,6 +170,24 @@ class RuntimeTests(ConfigCase):
             changed = prompt_runtime_env(self.cfg, overrides)
         self.assertEqual(changed, RuntimeOverrides(tiling=True, parallel=False))
 
+    def test_editor_enum_choices(self) -> None:
+        from config import prompt_runtime_env
+
+        with patch("builtins.input", side_effect=[" TEXT ", "Default", "block", "", ""]):
+            selected = prompt_runtime_env(None, RuntimeOverrides())
+        # StrEnum 和同值字符串相等，需检查实际返回的枚举成员。
+        self.assertIs(selected.offload, OffloadStrategy.TEXT)
+        self.assertIs(selected.mode, CompileMode.DEFAULT)
+        self.assertIs(selected.scope, CompileScope.BLOCK)
+        with (
+            patch("builtins.input", side_effect=["", "bad", "-", "", ""]),
+            self.assertLogs("config", "WARNING"),
+        ):
+            changed = prompt_runtime_env(None, selected)
+        self.assertIs(changed.offload, OffloadStrategy.TEXT)
+        self.assertIs(changed.mode, CompileMode.DEFAULT)
+        self.assertIsNone(changed.scope)
+
     def test_interactive_preflight_failure(self) -> None:
         overrides = RuntimeOverrides(mode=CompileMode.NONE)
         error = vram.VramPreflightError("显存不足")

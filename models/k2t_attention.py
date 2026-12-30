@@ -69,7 +69,8 @@ class _TextMath:
                 enable_gqa=attn.num_heads != attn.num_kv_heads,
             )
         out = out.to(q.dtype).transpose(1, 2).flatten(2, 3)
-        return attn.to_out[0](out * torch.sigmoid(gate))
+        project: Callable[[Tensor], Tensor] = attn.to_out[0]
+        return project(out * torch.sigmoid(gate))
 
 
 class _CompactGQA:
@@ -96,7 +97,8 @@ class _CompactGQA:
         out = F.scaled_dot_product_attention(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True
         )
-        return attn.to_out[0](out.transpose(1, 2).flatten(2, 3) * torch.sigmoid(gate))
+        project: Callable[[Tensor], Tensor] = attn.to_out[0]
+        return project(out.transpose(1, 2).flatten(2, 3) * torch.sigmoid(gate))
 
 
 def text_math(fusion: Krea2TextFusion) -> AbstractContextManager[None]:

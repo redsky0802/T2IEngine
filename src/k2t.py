@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _project_text(
     fusion: torch.nn.Module,
-    projection: torch.nn.Module,
+    projection: Callable[[torch.Tensor], torch.Tensor],
     embeds: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor:
@@ -280,7 +280,8 @@ class K2TPipeline(DiffusersPipeline["Krea2Pipeline", Prompt], model_type=ModelTy
         return None
 
     def _decode_latents(self, latents: torch.Tensor, cfg: PipelineConfig) -> torch.Tensor:
-        z = self.pipe._unpack_latents(latents, *self._decode_size(cfg))
+        unpack: Callable[[torch.Tensor, int, int], torch.Tensor] = self.pipe._unpack_latents
+        z = unpack(latents, *self._decode_size(cfg))
 
         vae = self.pipe.vae
         shape = (1, vae.config.z_dim, 1, 1, 1)

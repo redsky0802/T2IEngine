@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import tomli_w
 
@@ -534,6 +534,9 @@ class PipelineConfig:
             return False
 
 
+_Choice = TypeVar("_Choice", bound=StrEnum)
+
+
 def prompt_runtime_env(
     cfg: PipelineConfig | None, overrides: RuntimeOverrides
 ) -> RuntimeOverrides:
@@ -550,16 +553,16 @@ def prompt_runtime_env(
                 logger.warning("忽略未知模型类型 %s", model)
         cfg.model_id = input(f"模型路径 [{cfg.model_id}]: ").strip() or cfg.model_id
 
-    def choice(label: str, value: StrEnum, previous: Any) -> Any:
-        choices = "/".join(type(value))
-        answer = input(f"{label} {choices} [{value}]: ").strip().lower()
-        if not answer or answer == "-":
-            return previous if not answer else None
-        try:
-            return type(value)(answer)
-        except ValueError:
+    def choice(label: str, value: _Choice, previous: _Choice | None) -> _Choice | None:
+        choices = {member.value: member for member in type(value)}
+        answer = input(f"{label} {'/'.join(choices)} [{value}]: ").strip().lower()
+        if answer == "-":
+            return None
+        if answer in choices:
+            return choices[answer]
+        if answer:
             logger.warning("忽略无效选项 %s", answer)
-            return previous
+        return previous
 
     def flag(label: str, value: bool, previous: bool | None) -> bool | None:
         answer = input(f"{label} y/n [{'y' if value else 'n'}]: ").strip().lower()

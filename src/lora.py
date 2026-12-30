@@ -13,8 +13,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     import torch
-    from safetensors import safe_open
+
+    class _TorchTensorFile(Protocol):
+        """仅描述 safe_open(framework="pt") 使用的读取接口。"""
+
+        def keys(self) -> list[str]: ...
+        def metadata(self) -> dict[str, str] | None: ...
+        def get_tensor(self, name: str, /) -> torch.Tensor: ...
 
 logger = logging.getLogger(__name__)
 _K2T_PROJECTOR_DIFF = "diffusion_model.txtfusion.projector.diff"
@@ -139,7 +147,7 @@ def _prepare_targets(dit: Any, state: dict[str, torch.Tensor]) -> set[str]:
     return targets
 
 
-def _k2t_projector_lora(dit: Any, file: safe_open) -> dict[str, torch.Tensor]:
+def _k2t_projector_lora(dit: Any, file: _TorchTensorFile) -> dict[str, torch.Tensor]:
     import torch
     from diffusers.models.transformers.transformer_krea2 import Krea2Transformer2DModel
 
@@ -170,6 +178,7 @@ def _read_lora_state(
     source: str | dict[str, torch.Tensor] = str(path)
     projector: dict[str, torch.Tensor] = {}
     # Diffusers 会过滤部分 DoRA 键。必须先检查原件，避免只加载其中的普通 LoRA。
+    file: _TorchTensorFile
     with safe_open(path, framework="pt", device="cpu") as file:
         keys = file.keys()
         for key in keys:
