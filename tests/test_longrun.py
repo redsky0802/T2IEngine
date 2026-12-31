@@ -2,6 +2,7 @@
 
 import io
 import json
+import signal
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext, redirect_stdout
@@ -101,6 +102,7 @@ class LongRunTests(PipelineCase):
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(common, "start", return_value=self.root))
         self.enterContext(patch.object(torch.version, "hip", "7.17"))
+        self.send = self.enterContext(patch.object(signal, "raise_signal", side_effect=KeyboardInterrupt))
         self.enterContext(patch.object(torch.cuda, "reset_peak_memory_stats"))
         self.enterContext(patch.object(torch.cuda, "memory_allocated", return_value=0))
         self.enterContext(patch.object(torch.cuda, "memory_reserved", return_value=0))
@@ -137,11 +139,24 @@ class LongRunTests(PipelineCase):
             ] * len(z)
             return z.reshape(len(z), 1, 1, 1, 1)
 
+        def sample(**kwargs: object) -> object:
+            pipe.scheduler.step()
+            return pipe.return_value
+
+        def decode(z: torch.Tensor, **kwargs: object) -> object:
+            pipe.vae.decoder.mid_block(z)
+            return pixels
+
+        pipe.scheduler = SimpleNamespace(step=MagicMock())
+        pipe.side_effect = sample
+        pipe.vae.decoder.mid_block = torch.nn.Identity()
+        pipe.vae.decode.side_effect = decode
         pipe._unpack_latents.side_effect = unpack
         pipe.vae.config.z_dim = 1
         pipe.vae.config.latents_mean = [0.0]
         pipe.vae.config.latents_std = [1.0]
-        pipe.vae.decode.return_value = (torch.zeros(1, 1, 1, 1, 1),)
+        pixels = (torch.zeros(1, 1, 1, 1, 1),)
+        pipe.vae.decode.return_value = pixels
         self.enterContext(patch("k2t.load_k2t_pipeline", return_value=pipe))
         return pipe
 
@@ -154,6 +169,7 @@ class LongRunTests(PipelineCase):
             patch.object(torch.cuda, "mem_get_info", side_effect=[(n, 16 << 30) for n in readings]),
         ):
             self.assertEqual(vae.main(), 0)
+        self.send.assert_not_called()
         self.assertEqual(self.events("decode")[-1]["usable_mib"], 9 * 1024)
         self.assertEqual(
             [r["batches"] for r in self.events("decode")],
@@ -185,7 +201,7 @@ class LongRunTests(PipelineCase):
             encoding="utf-8",
         )
         # 首次预热后中断采样。再次运行必须重新加载，且保留第一次归档。
-        pipe.side_effect = [pipe.return_value, KeyboardInterrupt] + [pipe.return_value] * 5
+        step = pipe.scheduler.step
         args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
         with (
             patch.object(sys, "argv", args),
@@ -199,6 +215,10 @@ class LongRunTests(PipelineCase):
         )
         self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
         (event,) = self.events("interrupted")
+        self.send.assert_called_once_with(signal.SIGINT)
+        self.assertIs(pipe.scheduler.step, step)
+        self.assertEqual(step.call_count, 7)
+        self.assertEqual(self.events("inject")[0]["point"], "scheduler.step")
         self.assertEqual((event["case"], event["phase"]), ("001-V1", "sample"))
         self.assertEqual((event["samples_started"], event["attempts"]), (1, []))
         self.assertTrue(event["target_hit"])
@@ -224,74 +244,116 @@ class LongRunTests(PipelineCase):
     def test_interrupted_decode(self) -> None:
         pipe = self.vae_pipe()
         decode = pipe.vae.decode
-        decode.side_effect = [decode.return_value, KeyboardInterrupt] + [decode.return_value] * 2
         args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
         with patch.object(sys, "argv", args):
             self.assertEqual(vae.main(), 0)
         self.assertIs(pipe.vae.decode, decode)
-        self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [2, 1, 2, 1])
+        self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [2, 2, 1])
         pipe.vae.clear_cache.assert_called_once()
         self.assertEqual(pipe.transformer.set_attention_backend.call_count, 2)
         (event,) = self.events("interrupted")
         self.assertEqual((event["case"], event["phase"]), ("001-V3", "decode"))
-        self.assertEqual((event["attempts"], event["batches"]), ([2, 1], [2]))
+        self.send.assert_called_once_with(signal.SIGINT)
+        self.assertEqual(self.events("inject")[0]["point"], "vae.decoder.mid_block")
+        self.assertEqual((event["attempts"], event["batches"]), ([2], []))
         self.assertTrue(event["target_hit"])
         self.assertEqual(self.events("summary")[0]["interrupt_missed"], [])
         (row,) = self.events("decode")
         self.assertEqual(
             (row["case"], row["attempts"], row["status"]), ("001-V3-retry", [2, 1], "PASS")
         )
-        # 中断时第一批已经进入保存队列，重跑应使用独立目录，保留原始现场。
-        self.assertEqual(
-            sorted(p.name for p in (self.root / "001-V3").glob("*.png")),
-            ["k2t-42-sample.png", "k2t-43-sample.png"],
-        )
-        self.assertEqual(event["png"], ["k2t-42-sample.png", "k2t-43-sample.png"])
+        self.assertEqual(event["png"], [])
+        self.assertEqual(event["source"], "auto")
+        self.assertEqual(self.events("closed"), [{"event": "closed", "case": "001-V3"}])
+        self.assertEqual(self.events("reloaded"), [{"event": "reloaded", "case": "001-V3"}])
+        self.assertEqual(len(list((self.root / "001-V3-retry").glob("*.png"))), 3)
 
-    def test_late_interrupt_does_not_pass(self) -> None:
+    def test_interrupt_budget_before_reload(self) -> None:
         self.vae_pipe()
-        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
-        # 首次派发已完成保存，收尾时才收到中断。
-        dispatch = K2TPipeline.dispatch_pipeline
-
-        def late(engine: K2TPipeline, cfg: PipelineConfig) -> None:
-            dispatch(engine, cfg)
-            if cfg.outdir.name == "001-V3":
-                raise KeyboardInterrupt
-
-        with patch.object(sys, "argv", args), patch.object(K2TPipeline, "dispatch_pipeline", new=late):
-            self.assertEqual(vae.main(), 1)
-        (event,) = self.events("interrupted")
-        self.assertEqual((event["phase"], event["batches"], len(event["png"])), ("finish", [2, 1], 3))
-        self.assertFalse(event["target_hit"])
+        args = ["vae", "--cases", "V3", "--retry-interrupt", "--compile", "none"]
+        # 第一次只能解码一张，重载后恢复两张。重跑正常仍需单独补测。
+        readings = [(10 << 30, 16 << 30), (16 << 30, 16 << 30)]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(torch.cuda, "mem_get_info", side_effect=readings),
+        ):
+            self.assertEqual(vae.main(), 3)
+        self.assertEqual(self.events("interrupted")[0]["status"], "LIMITED")
         self.assertEqual(self.events("decode")[0]["status"], "PASS")
-        self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V3"])
+        self.assertEqual(self.events("summary")[0]["limited"], 1)
 
-    def test_warmup_and_missing_interrupts(self) -> None:
+    def test_rearm_only_for_new_case(self) -> None:
+        self.vae_pipe()
+        args = ["vae", "--retry-interrupt", "--rounds", "2", "--compile", "none"]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(vae.main(), 0)
+        expected = ["001-V1", "001-V3", "002-V1", "002-V3"]
+        self.assertEqual([e["case"] for e in self.events("inject")], expected)
+        self.assertEqual([e["case"] for e in self.events("decode")], [n + "-retry" for n in expected])
+        self.assertEqual(self.send.call_count, 4)
+
+    def test_missing_hooks_do_not_pass(self) -> None:
         pipe = self.vae_pipe()
-        pipe.side_effect = [KeyboardInterrupt] + [pipe.return_value] * 9
+        pipe.side_effect = pipe.vae.decode.side_effect = None
         args = ["vae", "--cases", "V1", "V3", "--compile", "none", "--retry-interrupt"]
         with patch.object(sys, "argv", args):
             self.assertEqual(vae.main(), 1)
-        (event,) = self.events("interrupted")
-        self.assertEqual(event["phase"], "warmup")
-        self.assertFalse(event["target_hit"])
+        self.send.assert_not_called()
+        self.assertFalse(self.events("interrupted"))
+        self.assertEqual(self.events("summary")[0]["failed"], 2)
         self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V1", "001-V3"])
 
-    def test_interrupt_before_decode(self) -> None:
+    def test_inherited_sigint_ignore(self) -> None:
         self.vae_pipe()
-        self.fail_decode(1, KeyboardInterrupt)
-        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
-        with patch.object(sys, "argv", args):
-            self.assertEqual(vae.main(), 1)
-        (event,) = self.events("interrupted")
-        self.assertEqual((event["phase"], event["attempts"], event["batches"]), ("batch", [2], []))
-        self.assertFalse(event["target_hit"])
-        self.assertEqual(self.events("summary")[0]["interrupt_missed"], ["001-V3"])
+        args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(signal, "getsignal", return_value=signal.SIG_IGN),
+            patch.object(signal, "signal") as install,
+        ):
+            self.assertEqual(vae.main(), 0)
+        self.assertEqual(
+            [call.args for call in install.call_args_list],
+            [(signal.SIGINT, signal.default_int_handler), (signal.SIGINT, signal.SIG_IGN)],
+        )
 
-    def test_second_interrupt_aborts(self) -> None:
+    def test_ignored_signal_does_not_pass(self) -> None:
+        self.vae_pipe()
+        self.send.side_effect = None
+        args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
+        with (
+            patch.object(sys, "argv", args),
+            self.assertLogs("tests.longrun.vae", "ERROR"),
+            self.assertRaisesRegex(RuntimeError, "SIGINT"),
+        ):
+            vae.main()
+        self.assertFalse(self.events("reloaded"))
+
+    def test_external_interrupt_during_warmup(self) -> None:
+        pipe = self.vae_pipe()
+        pipe.side_effect = KeyboardInterrupt
+        args = ["vae", "--cases", "V1", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args), self.assertRaises(KeyboardInterrupt):
+            vae.main()
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["phase"], event["source"]), ("warmup", "external"))
+        self.assertFalse(event["will_retry"])
+        self.send.assert_not_called()
+
+    def test_external_interrupt_during_decode(self) -> None:
         pipe = self.vae_pipe()
         pipe.vae.decode.side_effect = KeyboardInterrupt
+        args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
+        with patch.object(sys, "argv", args), self.assertRaises(KeyboardInterrupt):
+            vae.main()
+        (event,) = self.events("interrupted")
+        self.assertEqual((event["phase"], event["source"]), ("decode", "external"))
+        self.assertFalse(event["target_hit"])
+        self.assertFalse(self.events("reloaded"))
+
+    def test_second_interrupt_aborts(self) -> None:
+        self.vae_pipe()
+        self.fail_decode(2, KeyboardInterrupt)
         args = ["vae", "--cases", "V3", "--compile", "none", "--retry-interrupt"]
         with patch.object(sys, "argv", args), self.assertRaises(KeyboardInterrupt):
             vae.main()

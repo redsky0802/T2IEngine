@@ -128,11 +128,11 @@ python -B -m tests.longrun.vae --cases V1 V3 --rounds 3
 - `3 LIMITED` 没有失败，但可用预算不足，至少一例按预算选择了更小批量。需空出显存后复验。
 - `1 FAIL` 批次异常、重试或 OOM。即使缩批后保存成功，也会报告这次回归。
 
-手动复现中断时运行以下命令。等 V1 正式采样、V3 VAE 解码各自的提示出现后立即按一次 Ctrl-C。
-本选项只处理每例派发期间的首次中断，在同一进程释放并重新加载管线，改用 `-retry` 子目录重跑。
-重跑时再次中断会退出。只有正式 `_sample` 或 `vae.decode` 调用内捕获的中断才分别命中 V1、V3。
-核对 `interrupted.target_hit`、原始目录和重跑的 `decode` 记录。缺少目标中断时
-`summary.interrupt_missed` 列出对应轮次和用例，退出码为 1。解码统计仍单独保留。
+以下命令自动测试中断恢复，无需按键。V1 在首张正式采样的第一步调度后触发，
+V3 在首批 VAE 解码内部触发。每轮每例仅发送一次 SIGINT，在同一进程关闭并重新加载管线，
+使用独立的 `-retry` 子目录重跑。操作人员按 Ctrl-C 会取消测试。
+检查 `inject`、`interrupted.target_hit`、`closed`、`reloaded` 和重跑 `decode`。
+缺少中断时列入 `summary.interrupt_missed`，退出码 1。首批预算受限仍按 LIMITED 记录。
 
 ```bash
 python -B -m tests.longrun.vae --cases V1 V3 --retry-interrupt

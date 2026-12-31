@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run or import the test/0004 suite with the test/0006 runner."""
+"""Run or import long tests and archive each batch with its evidence."""
 from __future__ import annotations
 
 import argparse
@@ -22,11 +22,11 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 # This identifies the test suite. The collector can be installed after the run.
-SERIES = "0004"
+SERIES = "0007"
 BASE = Path("results/test") / SERIES
 PYTHON = [sys.executable, "-B", "-u"]
 RUN_NAME = re.compile(r"longrun-(vae|switch)-[a-zA-Z0-9_-]+")
-BATCH_NAME = re.compile(r"test-0004-[a-zA-Z0-9_-]+")
+BATCH_NAME = re.compile(rf"test-{SERIES}-[a-zA-Z0-9_-]+")
 GROUPS = {
     "config": "runtime k2t_config session",
     "models": "models lora lora_models",
@@ -44,12 +44,12 @@ SUITES = {
     "aw64": "AW64 实卡往返",
     "w9": "K2T VAE，默认 V1–V6",
     "w10": "ZIT / K2T 切换，默认 5 轮",
-    "interrupt": "手动中断恢复，可单选 V1 采样或 V3 解码",
+    "interrupt": "自动中断恢复，可单选 V1 采样或 V3 解码",
     "strict": "全仓 Zuban 严格检查（独立项目）",
     "config": "配置与会话", "models": "模型与 LoRA", "pipeline": "推理与编译",
     "memory": "显存与解码", "ops": "K2T 算子", "longrun": "长测入口单测",
 }
-BUNDLE = ["env", "zuban", "inductor", "preview", "aw64", "w9", "w10"]
+BUNDLE = ["env", "zuban", "inductor", "preview", "aw64", "interrupt", "w9", "w10"]
 INTERRUPT_CASES = ("V1", "V3")
 REPORT = dict[str, Any]
 DEVICE_PROBE = """import json, torch
@@ -126,7 +126,8 @@ def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
     opts = [part for key in ("k2t", "compile", "compile_scope") if (v := getattr(a, key))
             for part in ("--" + key.replace("_", "-"), v)]
     vae = PYTHON + ["-m", "tests.longrun.vae", *opts]
-    interrupt = vae + ["--cases", *(a.cases or INTERRUPT_CASES), "--retry-interrupt",
+    targets = [case for case in (a.cases or INTERRUPT_CASES) if case in INTERRUPT_CASES]
+    interrupt = vae + ["--cases", *targets, "--retry-interrupt",
                        "--rounds", str(a.w9_rounds)]
     switch = PYTHON + ["-m", "tests.longrun.switch", *opts]
     if a.zit:
@@ -152,7 +153,7 @@ def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
                      "T2I_TEST_AW64")],
         "preview": [Job("preview-w9", vae + ["--dry-run"]), Job("preview-w10", switch + ["--dry-run"])],
         "w9": [Job("w9", vae + out)], "w10": [Job("w10", switch + out)],
-        "interrupt": [Job("interrupt", interrupt + out)],
+        "interrupt": [Job("interrupt", interrupt + out)] if targets else [],
     }
     for key, group in GROUPS.items():
         commands[key] = [Job(key, unit + ["-v"] + [f"tests.test_{s}" for s in group.split()])]
@@ -166,7 +167,7 @@ def describe(job: Job) -> str:
 def run_job(job: Job, engine: Path, folder: Path) -> REPORT:
     print(f"\n[{job.name}] {describe(job)}", flush=True)
     if job.name == "interrupt":
-        print("请等候目标阶段的提示，每例仅按一次 Ctrl-C，自动重跑时不要再按。", flush=True)
+        print("自动发送 SIGINT 并重跑，无需按键。按 Ctrl-C 将取消整个批次。", flush=True)
     env = os.environ.copy()
     for key in ("T2I_TEST_AW64", "T2I_TEST_INDUCTOR"):
         env.pop(key, None)
@@ -210,6 +211,9 @@ def run_job(job: Job, engine: Path, folder: Path) -> REPORT:
                     child.terminate()
                     child.wait()
     runs = sorted(p.name for p in set(folder.glob("longrun-*")) - before)
+    # 自动信号仅在长测进程内产生。运行器收到的 Ctrl-C 始终取消整批。
+    if rec["signals"]:
+        rc = 130
     rec.update(exit=rc if rc >= 0 else 128 - rc, ended=now(),
                seconds=round(time.monotonic() - start, 3), runs=runs)
     print(f"\n[{job.name}] exit={rec['exit']}  {' '.join(runs)}", flush=True)
@@ -239,6 +243,7 @@ def inspect_run(path: Path) -> REPORT:
                     "interruptions": [], "interrupt_events": [], "summary": None,
                     "start": None, "invalid_lines": []}
     recovered = set()
+    trace: dict[str, list[str]] = {}
     if (path / "results.jsonl").exists():
         with (path / "results.jsonl").open("rb") as f:
             for n, line in enumerate(f, 1):
@@ -252,6 +257,11 @@ def inspect_run(path: Path) -> REPORT:
                 kind = event.get("event")
                 if kind in ("start", "summary"):
                     info[kind] = event
+                if kind in ("inject", "interrupted", "closed", "reloaded", "decode"):
+                    label = str(event.get("case")).removesuffix("-retry")
+                    trace.setdefault(label, []).append(kind)
+                if kind == "inject":
+                    info.setdefault("injections", []).append(event)
                 if kind == "interrupted":
                     info["interruptions"].append(event.get("case"))
                     info["interrupt_events"].append(event)
@@ -261,10 +271,23 @@ def inspect_run(path: Path) -> REPORT:
     targets = start.get("interrupt_targets")
     if isinstance(targets, dict):
         pending = {}
+        auto = start.get("interrupt_mode") == "auto"
+        if auto:
+            info["interrupt_trace"] = trace
         for label, phase in targets.items():
             hits = [e for e in info["interrupt_events"] if e.get("case") == label]
+            injections = [e for e in info.get("injections", []) if e.get("case") == label]
             if len(hits) != 1 or hits[0].get("phase") != phase or hits[0].get("target_hit") is not True:
                 pending[label] = f"缺少 {phase} 中断证据"
+            elif auto and (
+                len(injections) != 1 or injections[0].get("target") != phase
+                or injections[0].get("signal") != "SIGINT"
+                or hits[0].get("source") != "auto" or hits[0].get("will_retry") is not True
+                or trace.get(label) != ["inject", "interrupted", "closed", "reloaded", "decode"]
+            ):
+                pending[label] = "自动中断、关闭、重载或重跑记录不完整"
+            elif auto and hits[0].get("status") != "PASS":
+                pending[label] = "首次中断未达到目标批量或出现重试"
             elif label + "-retry" not in recovered:
                 pending[label] = "缺少重跑 PASS"
         info["interrupt_pending"] = pending
@@ -312,7 +335,7 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
     old = bool(a.collect)
     state = snapshot(engine)
     report: REPORT = {
-        "id": batch.name, "platform": a.platform, "mode": "import" if old else "run",
+        "series": SERIES, "id": batch.name, "platform": a.platform, "mode": "import" if old else "run",
         "started": now(), "review": "PENDING", "note": a.note, "jobs": [], "runs": {},
         "runner_sha256": sha(Path(__file__)),
         "engine": {"head": a.engine_sha, "changes": None} if old else state,
@@ -336,7 +359,7 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
             rec = run_job(job, engine, batch)
             report["jobs"].append(rec)
             save(record, report)
-            if rec["exit"] == 130 or (rec["signals"] and job.name != "interrupt"):
+            if rec["exit"] == 130:
                 break
         report["engine_end"] = snapshot(engine)
     for p in sorted(batch.glob("longrun-*")):
@@ -354,6 +377,7 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
 
 
 def payload(batch: Path, report: REPORT, *, seal: bool = False) -> dict[str, str]:
+    require(report.get("series") == SERIES, f"仅支持 test/{SERIES} 批次，请核对运行器版本")
     require(BATCH_NAME.fullmatch(batch.name) is not None and report.get("id") == batch.name
             and bool(report.get("ended")), "需要完整的本地批次目录")
     require(report.get("platform") in {"gentoo", "wsl2", "linux"}, "未知平台")
@@ -516,7 +540,7 @@ def menu(a: argparse.Namespace, root: Path) -> None:
 
 
 def parse() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="test/0006 运行器，采集 test/0004 测试集。无参数时开启交互菜单。")
+    parser = argparse.ArgumentParser(description=f"test/{SERIES} 运行器，自动中断并恢复。无参数时开启交互菜单。")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tests", nargs="+", type=str.lower, choices=["all", *SUITES])
     mode.add_argument("--collect", nargs="+", type=Path, help="导入指定的旧长测目录，不重新运行")
@@ -573,8 +597,9 @@ def main() -> int:
     require((root / "tests/longrun/common.py").is_file() and (root / "src/k2t.py").is_file(),
             "请在引擎根目录运行，或使用 --engine")
     if a.plan:
+        print(f"测试集 test/{SERIES}，本地 outputs/test-{SERIES}-*，归档 {BASE / a.platform}")
         if a.tests:
-            for job in jobs(a, Path("outputs/<batch>")):
+            for job in jobs(a, Path(f"outputs/test-{SERIES}-<batch>")):
                 print(job.name, describe(job))
         else:
             print("已有记录", *(a.collect or [a.resume]))
