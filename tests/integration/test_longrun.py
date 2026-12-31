@@ -14,6 +14,8 @@ from unittest.mock import MagicMock, patch
 import torch
 from PIL import Image
 
+from tests.acceptance.fixtures import task
+from tests.acceptance.flows import recover
 from tests.engine import (
     CompileMode,
     CompileScope,
@@ -31,7 +33,7 @@ from tests.pipeline_case import ConfigCase, PipelineCase
 
 class TemplateTests(ConfigCase):
     def test_sample_templates_and_overrides(self) -> None:
-        root = Path(__file__).resolve().parents[1]
+        root = Path(__file__).resolve().parents[2]
         parser = common.parser("test", rounds=1)
         for model in ModelType:
             with self.subTest(model=model):
@@ -192,6 +194,27 @@ class LongRunTests(PipelineCase):
             [(r["usable_mib"], r["batches"], r["status"]) for r in self.events("decode")],
             [(12375, [3, 1], "PASS"), (12374, [2, 2], "LIMITED")],
         )
+
+    def test_interactive_recovery(self) -> None:
+        pipe = self.vae_pipe()
+        image = Image.new("RGB", (64, 64))
+        image.putpixel((0, 0), (10, 50, 90))
+        pipe.image_processor.postprocess.side_effect = lambda *a, **kw: [image]
+        with (
+            patch.object(K2TPipeline, "_prepare_sampling", return_value=nullcontext()),
+            patch("main.setup_pipeline_logger"), patch("main.lock_glibc_allocator"),
+        ):
+            for phase in ("sample", "decode"):
+                root = self.root / phase
+                root.mkdir()
+                cfg = task("k2t", root / "first", 64, 64, 2, "none")
+                recover(root, cfg, phase, 0)
+                rows = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
+                self.assertEqual(rows[-1]["event"], "recovered")
+                self.assertEqual(rows[-1]["phase"], phase)
+                self.assertEqual(rows[-1]["command"], "r")
+                self.assertTrue(rows[-1]["same_pixels"])
+        self.assertEqual(self.send.call_count, 2)
 
     def test_interrupted_case(self) -> None:
         pipe = self.vae_pipe()

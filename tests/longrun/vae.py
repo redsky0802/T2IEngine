@@ -19,8 +19,9 @@ from tests.engine import (
     VaeDecodeOptions,
     vram_reserve_bytes,
 )
+from tests.events import record
 from tests.longrun import common
-from tests.longrun.common import MIB, record
+from tests.longrun.common import MIB
 
 logger = logging.getLogger(__name__)
 

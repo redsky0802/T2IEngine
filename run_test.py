@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run or import long tests and archive each batch with its evidence."""
+"""按平台和工作流选测，封存证据并按需归档。"""
 from __future__ import annotations
 
 import argparse
@@ -21,44 +21,20 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from tests.acceptance.plan import FLOWS, MENU, PROFILES, plan
+from tests.acceptance.resources import inventory
+
 # This identifies the test suite. The collector can be installed after the run.
-SERIES = "0007"
+SERIES = "0008"
 BASE = Path("results/test") / SERIES
 PYTHON = [sys.executable, "-B", "-u"]
-RUN_NAME = re.compile(r"longrun-(vae|switch)-[a-zA-Z0-9_-]+")
+RUN_NAME = re.compile(r"longrun-(vae|switch|accept|preflight)-[a-zA-Z0-9_-]+")
 BATCH_NAME = re.compile(rf"test-{SERIES}-[a-zA-Z0-9_-]+")
-GROUPS = {
-    "config": "runtime k2t_config session",
-    "models": "models lora lora_models",
-    "pipeline": "pipeline compile k2t",
-    "memory": "vram preflight k2t_vae",
-    "ops": "k2t_text k2t_fp8 k2t_a32 k2t_aw64",
-    "longrun": "longrun runner",
-}
-SUITES = {
-    "env": "pip check 和 Bash 环境测试",
-    "zuban": "tests 普通、严格检查",
-    "unit": "默认 CPU 单测",
-    "inductor": "完整单测，启用 CPU Inductor",
-    "preview": "W9、W10 预览，不加载模型",
-    "aw64": "AW64 实卡往返",
-    "w9": "K2T VAE，默认 V1–V6",
-    "w10": "ZIT / K2T 切换，默认 5 轮",
-    "interrupt": "自动中断恢复，可单选 V1 采样或 V3 解码",
-    "strict": "全仓 Zuban 严格检查（独立项目）",
-    "config": "配置与会话", "models": "模型与 LoRA", "pipeline": "推理与编译",
-    "memory": "显存与解码", "ops": "K2T 算子", "longrun": "长测入口单测",
-}
-BUNDLE = ["env", "zuban", "inductor", "preview", "aw64", "interrupt", "w9", "w10"]
+BASIC = ["env", "ruff", "zuban", "strict", "unit"]
+DIAGNOSTICS = ("w9", "w10", "interrupt")
+SUITES = [*list(MENU)[:-1], *FLOWS, *BASIC, "inductor", "aw64", "preview", *DIAGNOSTICS]
 INTERRUPT_CASES = ("V1", "V3")
 REPORT = dict[str, Any]
-DEVICE_PROBE = """import json, torch
-cuda = torch.cuda
-gpu = cuda.is_available()
-print(json.dumps(dict(torch=torch.__version__, hip=torch.version.hip,
-    gpu=cuda.get_device_name() if gpu else None,
-    free_total_bytes=cuda.mem_get_info() if gpu else None)))
-"""
 
 
 def now() -> str:
@@ -119,19 +95,28 @@ class Job(NamedTuple):
     name: str
     argv: list[str]
     flag: str = ""
+    needs: tuple[str, ...] = ()
 
 
 def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
-    tasks = list(dict.fromkeys(s for name in a.tests for s in (BUNDLE if name == "all" else [name])))
-    opts = [part for key in ("k2t", "compile", "compile_scope") if (v := getattr(a, key))
+    tasks = list(dict.fromkeys(s for name in a.tests for s in (
+        BASIC if name in ("basic", "all") else [name])))
+    flows = plan(a.tests, a.platform, a.profiles, a.allow_large)
+    requirements: set[str] = {r for task in flows for r in task.requirements}
+    if "prepare" in tasks:
+        for profile in (a.profiles or ["zit", "k2t"]):
+            requirements.add(profile if profile in ("zit", "original") else "k2t")
+    if "w10" in tasks:
+        requirements.add("zit")
+    if set(tasks).intersection(DIAGNOSTICS):
+        requirements.add("k2t")
+    opts = [part for key in ("compile", "compile_scope") if (v := getattr(a, key))
             for part in ("--" + key.replace("_", "-"), v)]
     vae = PYTHON + ["-m", "tests.longrun.vae", *opts]
     targets = [case for case in (a.cases or INTERRUPT_CASES) if case in INTERRUPT_CASES]
     interrupt = vae + ["--cases", *targets, "--retry-interrupt",
                        "--rounds", str(a.w9_rounds)]
     switch = PYTHON + ["-m", "tests.longrun.switch", *opts]
-    if a.zit:
-        switch += ["--zit", a.zit]
     if a.cases:
         vae += ["--cases", *a.cases]
     vae += ["--rounds", str(a.w9_rounds)]
@@ -142,22 +127,46 @@ def jobs(a: argparse.Namespace, dest: Path) -> list[Job]:
     unit = PYTHON + ["-m", "unittest"]
     full = [*unit, "discover", "-v"]
     commands = {
-        "env": [Job("pip", PYTHON + ["-m", "pip", "check"]), Job("env", ["bash", "tests/test_env.sh"]),
-                Job("device", PYTHON + ["-c", DEVICE_PROBE])],
+        "env": [Job("pip", PYTHON + ["-m", "pip", "check"]), Job("env", ["bash", "tests/test_env.sh"])],
+        "ruff": [Job("ruff", ["ruff", "check", "."])],
         "zuban": [Job("zuban", ["zuban", "check", "tests"]),
                   Job("zuban-strict", ["zuban", "check", "--strict", "tests"])],
-        "strict": [Job("strict", ["zuban", "check", "--strict", "."])],
+        "strict": [Job("zuban-repo", ["zuban", "check", "."]), Job("strict", ["zuban", "check", "--strict", "."])],
         "unit": [Job("unit", full)],
         "inductor": [Job("inductor", full, "T2I_TEST_INDUCTOR")],
-        "aw64": [Job("aw64", unit + ["-v", "tests.test_k2t_aw64.AW64Tests.test_device_roundtrips"],
+        "aw64": [Job("aw64", unit + ["-v", "tests.unit.test_k2t_aw64.AW64Tests.test_device_roundtrips"],
                      "T2I_TEST_AW64")],
         "preview": [Job("preview-w9", vae + ["--dry-run"]), Job("preview-w10", switch + ["--dry-run"])],
         "w9": [Job("w9", vae + out)], "w10": [Job("w10", switch + out)],
         "interrupt": [Job("interrupt", interrupt + out)] if targets else [],
     }
-    for key, group in GROUPS.items():
-        commands[key] = [Job(key, unit + ["-v"] + [f"tests.test_{s}" for s in group.split()])]
-    return [job for name in tasks for job in commands[name] if not (name == "unit" and "inductor" in tasks)]
+    result = [job for name in tasks if name not in DIAGNOSTICS and name != "aw64"
+              for job in commands.get(name, []) if not (name == "unit" and "inductor" in tasks)]
+    gpu = bool(flows or set(tasks).intersection((*DIAGNOSTICS, "aw64")))
+    if gpu or requirements:
+        args = [*PYTHON, "-m", "tests.acceptance.resources", "--platform", a.platform,
+                "--models", *sorted(requirements), *out]
+        if gpu:
+            args.append("--gpu")
+        if a.build_missing:
+            args.append("--build")
+        result.append(Job("preflight", args))
+    for task in flows:
+        args = [*PYTHON, "-m", "tests.acceptance", task.flow, "--profiles", *task.profiles,
+                "--size", str(task.size), "--steps", str(task.steps),
+                "--rounds", str(a.rounds), "--max-sample-seconds", str(a.max_sample_seconds), *out]
+        if task.variant:
+            args.extend(["--variant", task.variant])
+        if a.compile:
+            args.extend(["--compile", a.compile])
+        if a.max_rss_growth_mib and task.flow == "stability":
+            args.extend(["--max-rss-growth-mib", str(a.max_rss_growth_mib)])
+        result.append(Job(task.name, args, needs=tuple(task.requirements)))
+    for name in tasks:
+        if name in DIAGNOSTICS or name == "aw64":
+            deps = () if name == "aw64" else ("zit","k2t") if name == "w10" else ("k2t",)
+            result.extend(job._replace(needs=deps) for job in commands[name])
+    return result
 
 
 def describe(job: Job) -> str:
@@ -169,6 +178,8 @@ def run_job(job: Job, engine: Path, folder: Path) -> REPORT:
     if job.name == "interrupt":
         print("自动发送 SIGINT 并重跑，无需按键。按 Ctrl-C 将取消整个批次。", flush=True)
     env = os.environ.copy()
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
     for key in ("T2I_TEST_AW64", "T2I_TEST_INDUCTOR"):
         env.pop(key, None)
     if job.flag:
@@ -188,7 +199,7 @@ def run_job(job: Job, engine: Path, folder: Path) -> REPORT:
             def forward(sig: int, frame: object) -> None:
                 rec["signals"].append({"at": now(), "number": sig})
                 if child.poll() is None:
-                    if job.name == "interrupt" and sig == signal.SIGINT:
+                    if (job.name == "interrupt" or job.name.startswith("recover-")) and sig == signal.SIGINT:
                         child.send_signal(sig)
                     else:
                         try:
@@ -243,6 +254,7 @@ def inspect_run(path: Path) -> REPORT:
                     "interruptions": [], "interrupt_events": [], "summary": None,
                     "start": None, "invalid_lines": []}
     recovered = set()
+    recovery: list[REPORT] = []
     trace: dict[str, list[str]] = {}
     if (path / "results.jsonl").exists():
         with (path / "results.jsonl").open("rb") as f:
@@ -260,6 +272,8 @@ def inspect_run(path: Path) -> REPORT:
                 if kind in ("inject", "interrupted", "closed", "reloaded", "decode"):
                     label = str(event.get("case")).removesuffix("-retry")
                     trace.setdefault(label, []).append(kind)
+                if kind in ("inject", "interrupted", "closed", "recovered"):
+                    recovery.append(event)
                 if kind == "inject":
                     info.setdefault("injections", []).append(event)
                 if kind == "interrupted":
@@ -291,6 +305,15 @@ def inspect_run(path: Path) -> REPORT:
             elif label + "-retry" not in recovered:
                 pending[label] = "缺少重跑 PASS"
         info["interrupt_pending"] = pending
+    elif start.get("workflow") == "recover":
+        phase = start.get("variant")
+        info["recovery"] = recovery
+        ok = ([e["event"] for e in recovery] == ["inject", "interrupted", "closed", "recovered"]
+              and recovery[0].get("signal") == "SIGINT" and recovery[0].get("target") == phase
+              and recovery[1].get("target_hit") is True and recovery[1].get("phase") == phase
+              and recovery[-1].get("phase") == phase and recovery[-1].get("command") == "r"
+              and recovery[-1].get("loaded") is True and recovery[-1].get("same_pixels") is True)
+        info["interrupt_pending"] = {} if ok else {str(phase): "中断、释放或原图重读证据不足"}
     elif "--retry-interrupt" in (start.get("command") or []):
         info["interrupt_pending"] = {"legacy": "旧记录缺少中断阶段，需人工核对"}
     info["directories"] = sorted(p.name for p in path.iterdir() if p.is_dir())
@@ -322,9 +345,54 @@ def message(report: REPORT) -> str:
     lines.extend([f"Review pending. Details in sessions/{report['id']}/run.json", ""])
     for job in report["jobs"]:
         rc = job["exit"]
-        lines.append(f"{job['name']} exit={rc if rc is not None else 'unknown'} " +
+        lines.append(f"{job['name']} {job.get('status', '')} exit={rc if rc is not None else 'unknown'} " +
                      " ".join(job["runs"]))
     return "\n".join(s.rstrip() for s in lines) + "\n"
+
+
+def execute(a: argparse.Namespace, batch: Path, report: REPORT) -> None:
+    prepared: REPORT = {}
+    halt = ""
+    statuses = {0: "PASS", 3: "LIMITED", 4: "DEGRADED", 130: "CANCELLED"}
+    for job in jobs(a, batch):
+        missing = [m for m in job.needs if prepared.get("models", {}).get(m)
+                   not in ("VERIFIED", "BUILT", "SOURCE")]
+        reason = halt or ("缺少可用模型 " + ", ".join(missing) if missing else "")
+        if "fp8" in job.name.split("-") and prepared.get("scaled_mm") is False:
+            reason = reason or "当前 PyTorch 缺少 scaled_mm"
+        if job.name == "attention-zit-flash" and not prepared.get("flash_installed"):
+            reason = reason or "未安装可选的外置 flash_attn"
+        if reason:
+            print(f"[{job.name}] SKIP {reason}")
+            rec: REPORT = {"name": job.name, "exit": None, "status": "SKIP", "reason": reason,
+                           "command": describe(job), "runs": []}
+        else:
+            rec = run_job(job, a.engine, batch)
+            rc = rec["exit"]
+            if job.name == "preflight" and rc == 0:
+                if len(rec["runs"]) == 1:
+                    prepared = inspect_run(batch / rec["runs"][0])["summary"] or {}
+                if not prepared or prepared.get("errors"):
+                    rc = 1
+                else:
+                    values = set(prepared["models"].values())
+                    if "INVALID" in values:
+                        rc = 1
+                    elif values.intersection(("MISSING", "NEEDS_BUILD")):
+                        rc = 3
+                report["preflight"] = prepared
+            rec["status"] = statuses.get(rc, "FAIL") if job.name == "preflight" or job.needs else (
+                "PASS" if rc == 0 else "CANCELLED" if rc == 130 else "FAIL")
+            if job.name == "preflight" and (not prepared or prepared.get("errors")):
+                halt = "环境预检失败"
+            if rec["status"] == "DEGRADED":
+                halt = "正式采样超过时间预算，停止本批后续负载"
+            if not halt and job.name.startswith("quick-") and rc:
+                halt = "单张预试未通过"
+        report["jobs"].append(rec)
+        save(batch / "run.json", report)
+        if rec["exit"] == 130:
+            break
 
 
 def capture(a: argparse.Namespace, engine: Path) -> Path:
@@ -343,9 +411,6 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
     }
     if old:
         report["collection_checkout"] = state
-    elif (set(a.tests) & {"all", "aw64", "w9", "w10", "interrupt"}
-          and (os.getenv("MIOPEN_FIND_MODE"), os.getenv("MIOPEN_DEBUG_DISABLE_FIND_DB")) != ("FAST", "1")):
-        print("提示：当前 MIOpen 设置与 FAST / 1 基线不同，请核对 env 入口。", file=sys.stderr)
     record = batch / "run.json"
     save(record, report)
     if old:
@@ -355,18 +420,18 @@ def capture(a: argparse.Namespace, engine: Path) -> Path:
             report["jobs"].append({"name": "import", "exit": rc, "runs": [src.name]})
             save(record, report)
     else:
-        for job in jobs(a, batch):
-            rec = run_job(job, engine, batch)
-            report["jobs"].append(rec)
-            save(record, report)
-            if rec["exit"] == 130:
-                break
+        execute(a, batch, report)
         report["engine_end"] = snapshot(engine)
     for p in sorted(batch.glob("longrun-*")):
         run_files(p)
         info = report["runs"][p.name] = inspect_run(p)
         if info["missing"] or not info["summary"] or info["invalid_lines"]:
             print(f"记录不完整，保留现场 {p.name}", file=sys.stderr)
+        if not old and (info["missing"] or not info["summary"] or info["invalid_lines"]
+                        or info.get("interrupt_pending")):
+            for job in report["jobs"]:
+                if p.name in job["runs"] and job["status"] == "PASS":
+                    job.update(status="FAIL", reason="任务退出成功但记录不完整")
         for label, reason in info.get("interrupt_pending", {}).items():
             print(f"{p.name} {label} {reason}", file=sys.stderr)
     report["ended"] = now()
@@ -383,7 +448,7 @@ def payload(batch: Path, report: REPORT, *, seal: bool = False) -> dict[str, str
     require(report.get("platform") in {"gentoo", "wsl2", "linux"}, "未知平台")
     files = {"run.json", "commit.txt"}
     if report["mode"] == "run":
-        files.update(j["name"] + ".log.gz" for j in report["jobs"])
+        files.update(j["name"] + ".log.gz" for j in report["jobs"] if j.get("status") != "SKIP")
     require(not batch.is_symlink() and all(not f.is_symlink() for f in batch.iterdir()),
             "批次内含软链接")
     expected = files | set(report["runs"]) | (set() if seal else {"files.json"})
@@ -496,12 +561,12 @@ def publish(repo: Path, batch: Path, report: REPORT, push: bool) -> None:
 
 
 def menu(a: argparse.Namespace, root: Path) -> None:
-    width = max(map(len, SUITES))
+    width = max(map(len, MENU))
     print(f" 0  {'collect':{width}}  导入保留的现场（不重跑）")
-    names = list(SUITES)
+    names = list(MENU)
     for i, name in enumerate(names, 1):
-        print(f"{i:2}  {name:{width}}  {SUITES[name]}")
-    print(f"    {'all':{width}}  " + " ".join(BUNDLE))
+        print(f"{i:2}  {name:{width}}  {MENU[name]}")
+
     selection = input("选编号或名称，空格分隔，回车退出 > ").lower().replace(",", " ").split()
     if not selection:
         raise SystemExit(0)
@@ -528,10 +593,12 @@ def menu(a: argparse.Namespace, root: Path) -> None:
     else:
         a.tests = [names[int(s) - 1] if s.isdigit() and 1 <= int(s) <= len(names) else s
                    for s in selection]
-        require(all(s in SUITES or s == "all" for s in a.tests), "无效测试项目")
-        if a.tests == ["interrupt"] and not a.cases:
-            pick = input("中断项目 V1 / V3，回车两项都测 > ").strip().upper()
-            a.cases = pick.replace(",", " ").split() or None
+        if a.tests == ["custom"]:
+            print("  ".join(f"{key} {desc}" for key,desc in FLOWS.items()))
+            a.tests = input("输入工作流名称，空格分隔 > ").lower().split()
+            require(bool(a.tests) and all(s in FLOWS for s in a.tests), "无效工作流")
+            a.profiles = input("配置 zit / k2t / original / bf16 / fp8，回车默认 > ").lower().split() or None
+        require(bool(a.tests) and all(s in SUITES or s == "all" for s in a.tests), "无效测试项目")
     print("归档平台", a.platform)
     if not a.plan and not a.commit:
         action = input("仅本地保存 [回车] / 提交 archive [c] / 提交并推送 [p] > ").strip().lower()
@@ -540,7 +607,7 @@ def menu(a: argparse.Namespace, root: Path) -> None:
 
 
 def parse() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=f"test/{SERIES} 运行器，自动中断并恢复。无参数时开启交互菜单。")
+    parser = argparse.ArgumentParser(description=f"test/{SERIES} 工作流运行器。无参数时开启交互菜单。")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--tests", nargs="+", type=str.lower, choices=["all", *SUITES])
     mode.add_argument("--collect", nargs="+", type=Path, help="导入指定的旧长测目录，不重新运行")
@@ -551,8 +618,11 @@ def parse() -> argparse.Namespace:
     parser.add_argument("--note", default="", help="追加环境说明、历史改动和人工操作")
     parser.add_argument("--engine-sha", help="仅导入，填写原始引擎提交号")
     parser.add_argument("--exits", nargs="+", help="仅导入，按顺序填写退出码，未知填 ?")
-    parser.add_argument("--k2t")
-    parser.add_argument("--zit")
+    parser.add_argument("--profiles", nargs="+", choices=PROFILES, help="仅选择指定的样例派生配置")
+    parser.add_argument("--build-missing", action="store_true", help="按需离线制作缺失的成品，绝不覆盖")
+    parser.add_argument("--allow-large", action="store_true", help="显式允许 WSL2 大图专项")
+    parser.add_argument("--max-sample-seconds", type=float, help="正式单张同步采样时间预算，0 关闭")
+    parser.add_argument("--rounds", type=int, default=3, help="稳定性轮数或基准热运行次数")
     parser.add_argument("--cases", nargs="+", type=str.upper, choices=[f"V{i}" for i in range(1, 7)],
                         help="W9 / 预览选 V1–V6，interrupt 仅选 V1 或 V3，默认两项")
     parser.add_argument("--w9-rounds", type=int, default=1)
@@ -571,11 +641,28 @@ def parse() -> argparse.Namespace:
         require(sys.stdin.isatty(), "非交互模式请指定 --tests、--collect 或 --resume")
         menu(a, a.engine)
     require(not (a.exits or a.engine_sha) or bool(a.collect), "历史信息只适用于 --collect")
+    require(not a.profiles or (set(a.profiles) <= set(PROFILES)
+            and len(a.profiles) == len(set(a.profiles))), "配置未知或重复")
+    if a.max_sample_seconds is None:
+        a.max_sample_seconds = 60.0 if a.platform == "wsl2" else 0.0
+    require(0 <= a.max_sample_seconds < float("inf") and a.rounds >= 1, "时间预算或轮数非法")
+    if a.tests:
+        if a.profiles:
+            require(bool(set(a.tests).intersection((*FLOWS, "quick","full","stability","benchmark","all"))),
+                    "--profiles 只用于工作流")
+        if host() == "wsl2" and not a.plan:
+            require(a.platform == "wsl2", "WSL2 不能以其他平台运行")
+        if a.platform == "wsl2" and set(a.tests).intersection(DIAGNOSTICS):
+            require(a.allow_large, "WSL2 原尺寸历史专项需显式 --allow-large")
+        if a.compile_scope or a.cases:
+            require(bool(set(a.tests).intersection((*DIAGNOSTICS, "preview"))),
+                    "编译范围和旧编号只适用于显式历史专项")
+        plan(a.tests, a.platform, a.profiles, a.allow_large)
     require(a.w9_rounds >= 1 and a.w10_rounds >= 1, "轮数必须为正数")
     if a.max_rss_growth_mib is not None:
-        require(a.max_rss_growth_mib > 0 and a.w10_rounds >= 3, "RSS 上限需大于零且 W10 至少三轮")
+        require(a.max_rss_growth_mib > 0 and a.w10_rounds >= 3 and a.rounds >= 3, "RSS 上限需大于零且 W10 至少三轮")
     if a.cases:
-        require(bool(set(a.tests or []) & {"all", "w9", "preview", "interrupt"}),
+        require(bool(set(a.tests or []) & {"w9", "preview", "interrupt"}),
                 "--cases 只适用于 W9、预览和中断恢复")
         require(len(set(a.cases)) == len(a.cases), "--cases 不能重复")
         if "interrupt" in a.tests:
@@ -596,6 +683,9 @@ def main() -> int:
     root = a.engine
     require((root / "tests/longrun/common.py").is_file() and (root / "src/k2t.py").is_file(),
             "请在引擎根目录运行，或使用 --engine")
+    if a.tests:
+        print("本机资源（仅检查入口文件）", inventory(Path.home()),
+              "env.sh", (Path.home() / ".config/t2iengine/env.sh").is_file())
     if a.plan:
         print(f"测试集 test/{SERIES}，本地 outputs/test-{SERIES}-*，归档 {BASE / a.platform}")
         if a.tests:
@@ -623,9 +713,12 @@ def main() -> int:
         return 0
     if 130 in codes:
         return 130
-    if codes - {0, 3}:
+    statuses = {j["status"] for j in report["jobs"]}
+    if "FAIL" in statuses:
         return 1
-    return 3 if 3 in codes else 0
+    if "DEGRADED" in statuses:
+        return 4
+    return 3 if statuses.intersection({"LIMITED", "SKIP"}) else 0
 
 
 if __name__ == "__main__":

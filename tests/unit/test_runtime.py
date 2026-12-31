@@ -29,7 +29,7 @@ from tests.engine import (
 )
 from tests.pipeline_case import ConfigCase
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class RuntimeTests(ConfigCase):

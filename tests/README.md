@@ -1,159 +1,46 @@
-# 回归测试
+# 从出图任务验收 T2IEngine
 
-在仓库根目录运行。普通单测只使用 CPU、小型本地模型和模拟设备，不下载权重。
+从引擎根目录运行 `python -B run_test.py`。完整命令、平台入口、资源准备及归档见[运行手册](../run_test.md)。本次重构对应 test/0008。一次工作流给出一个可复核的结果，内部的单元测试用于定位失败原因。
 
-```bash
-bash tests/test_env.sh
-python -B -m unittest discover -v
-python -B -m unittest tests.test_k2t_vae tests.test_longrun -v
-```
+## 从实际问题选择测试
 
-### 静态检查
+| 要确认的行为 | 选择 | 操作和通过条件 |
+| --- | --- | --- |
+| 本机能否使用现有模型 | `prepare` | 清点两套原版及成品，按需调用模型工具回读。缺成品时先看制作计划，显式允许后才制作并重新检查 |
+| 能否生成一张有效图片 | `quick` | 分别以 ZIT、K2T 原生注意力和 K2T FP8 加速配置运行。检查种子、尺寸、图像内容、有限潜变量、有效配置和释放 |
+| 同一批任务能否从归档复现 | `replay` | 两条提示词各用种子 42、43。在独立进程运行 `src/main.py -c`，重新读取实际归档，只改输出目录，另起进程重放。两组各四张，逐张比对解码后的 RGB |
+| 交互调整会不会无故重载或沿用错误模型 | `session` | 通过真实交互入口读取临时 TOML，依次换提示词和种子、调整宽度、打开分片，要求复用。切换模型或内核配置再切回，要求重载、旧 DiT 参数释放、原图恢复 |
+| 调整 LoRA 能否生效并还原 | `lora` | 无适配器 → 单个 → 半权重 → 恢复 → 叠加 → 新增项归零 → 移除新增项 → 全部移除。核对实际潜变量变化、复用或重载、归档 SHA-256 和最终原图 |
+| Ctrl-C 后能否在同一进程继续出图 | `recover` | 先生成参照。分别在预热后的首次正式 `scheduler.step` 和首个 VAE `decoder.mid_block` 发送一次 SIGINT，检查信号命中、首次现场只有配置、会话释放、输入 `r` 后重载、参数与参照图复现。两个阶段各自独立运行 |
+| 自动选批会不会丢图、串图或重试 | `decode` | 同三份固定种子的合成 CPU 潜变量交给 K2T VAE。串行必须逐张，自动选批须实际并行，核对输出顺序、数量、尝试批次、OOM 和分配重试。大图再走分片，整个场景不运行 DiT 采样 |
+| ZIT 实际走哪种注意力实现 | `attention` | 在隔离进程分别指定 PyTorch `_native_flash` 与外置 `flash`。读取实际 processor 的后端，完成相同输入的出图。普通 ZIT 任务另查自动选择。未安装外置包明确跳过，已安装但加载或运行出错记失败 |
 
-在已安装项目依赖和 Zuban 的环境中，从仓库根目录检查测试代码。Zuban 是可选开发工具。
+`full` 使用默认组合，快测再加 BF16 加速。它不隐式遍历所有配置的笛卡尔积。默认重放覆盖 ZIT 和 K2T，交互切换与 LoRA 再覆盖 FP8。恢复和独立解码使用 K2T 默认成品，注意力对照只用 ZIT。原版 K2T 需显式选择。
 
-```bash
-zuban check tests
-zuban check --strict tests
-```
+## 怎样判断结果
 
-## 按功能运行
+- 先核对预检、执行计划、Git 文件树、环境、退出码与所有跳过项。查看 `results.jsonl` 的 `start`、分项事件和 `summary`，再按 `engine.log`、配置和图片复核。缺失证据需单列。原始会话保留 `review=PENDING`。
+- 新工作流使用公开样例的模型与运行参数，在隔离目录指定固定输入。图像核对实际 PNG 清单、尺寸、非纯色、不同输入不重复，以及按文件名记录的 RGB 摘要。严格复现只限同环境、同配置和相同路径的运算。跨平台、不同后端或不同精度各自验收。
+- 解码改变批量或分片后若像素不同，记录对全部串行参照的 RGB 平均绝对误差。对应种子必须唯一最近，人工复核误差和分片边缘。该判据检查种子归属，不提供画质保证。512 边长没有越过分片阈值，不计入分片覆盖。解码任务的 TOML 表示解码参数，复现时用 `decode` 重新构造潜变量。
+- ZIT 与 K2T 都从实际模型头部读取目标层尺寸，临时生成两个固定的 rank-1 增量。K2T 另含 TextFusion projector 直接增量。测试结束删除临时权重，归档保留路径与摘要。通过 `lora` 重建，不能直接用已失效的临时路径重放。无第三方下载和私有权重依赖。
+- `stability` 默认三轮交替 ZIT 与 K2T。同一配置回切须复现，逐次核对旧 DiT 参数弱引用和显存。记录各模型第二次释放后的 RSS 基线，按需用 `--max-rss-growth-mib` 设本机上限。
+- `benchmark` 默认对照 K2T 与 FP8，分开报告新进程首次任务、同会话热运行与同步采样时间，保留热运行原值和中位数。默认三次热运行。保留磁盘缓存，首次任务可能命中已有缓存。计时含测试观测开销，配合环境、显存和日志解读。
 
-在仓库根目录执行下列任意一组。配置、会话和长测模板使用独立的临时目录。
-需要执行调度的用例再模拟显存和设备迁移。微型模型使用真实算子，实卡入口见下文。
+## 开发与定位
 
-| 分组 | 主要检查 |
+| 路径 | 范围 |
 | --- | --- |
-| 配置与会话 | 当前样例、运行默认值、CLI 和交互覆盖、K2T 内核组合、任务归档回读、管线复用与切换 |
-| 模型与 LoRA | ZIT BF16、K2T scaled-v2、打包器的 `--mixed` 转换、适配器校验、PEFT 注入和调权 |
-| 推理与编译 | 双模型采样、手动卸载、中断归档、编译档位、静态和动态形状、失败清理、微型 K2T 前向与参数释放 |
-| 显存与解码 | 驻留预算、共享存储、管线加载及派发前预检、分辨率和分片切换、K2T 选批、OOM 和 MIOpen 重试 |
-| K2T 算子 | 文本预计算、掩码和有效后缀、compact-gqa、FP8 GEMM、a32 与 aw64 的步幅和执行结果 |
-| 长测入口 | 检查运行器菜单与补测计划，用当前样例核对 CLI 覆盖，用模拟设备检查 W9、W10 的调度、判定和中断重跑 |
+| `acceptance/` | 平台计划、资源门槛、样例与合成数据、运行事件和用户操作 |
+| `integration/` | 运行器、模型制作与回读、会话、PEFT、恢复和长测边界的 CPU 回归 |
+| `unit/` | 配置、显存、卸载、解码回退、编译、预计算、FP8、a32 与 aw64 等局部约束 |
+| `longrun/` | 原尺寸显存预算和切换诊断。保留原先的选批参照与注入点，供故障复查 |
+| `test_env.sh` | 在临时目录测试 Bash 入口和缓存工具，不清理用户缓存 |
 
 ```bash
-python -B -m unittest -v tests.test_runtime tests.test_k2t_config tests.test_session
-python -B -m unittest -v tests.test_models tests.test_lora tests.test_lora_models
-python -B -m unittest -v tests.test_pipeline tests.test_compile tests.test_k2t
-python -B -m unittest -v tests.test_vram tests.test_preflight tests.test_k2t_vae
-python -B -m unittest -v tests.test_k2t_text tests.test_k2t_fp8 tests.test_k2t_a32 tests.test_k2t_aw64
-python -B -m unittest -v tests.test_longrun tests.test_runner
+python -B run_test.py --tests basic inductor
+python -B -m unittest -v tests.integration.test_workflows tests.integration.test_runner
+python -B -m unittest -v tests.unit.test_k2t_vae tests.integration.test_longrun
+python -B run_test.py --tests aw64
 ```
 
-`bash tests/test_env.sh` 另用临时 HOME 和模拟 SDK 检查两个 Bash 入口、缓存预览、隔离、清理和路径保护。
-默认 Python 测试不执行下列三项 CPU Inductor 编译及一项 aw64 实卡往返。
-若 PyTorch 缺少 `F.scaled_mm` 或 Diffusers 禁用动态代码，对应测试会另外跳过。
-
-## 可选编译和设备测试
-
-### K2T 文本预计算的编译对照
-
-默认单测检查编译范围、归约选项及缺失时的警告、按需编译和 LoRA 调权后的图复用。
-`compact-gqa` 的两种编译范围还会与独立的 FP32 MATH 文本投影对照，核对两类
-注意力的输入精度、掩码、有效行及中断时的处理器恢复。
-
-可选测试使用 CPU Inductor 编译微型 scaled-v2 模型，需要本地 C++ 工具链。
-`native` 反复切换预计算开关，逐位比较最终 BF16 潜变量，检查关闭管线后能否释放参数。
-另测 native 静态分块、compact 动态分块和动态完整主干。使用两种有效文本长度，
-检查同一路径重复派发时潜变量是否有限且相同，并逐位比较两种 compact 路径的文本投影。
-
-```bash
-T2I_TEST_INDUCTOR=1 python -B -m unittest tests.test_k2t_text -v
-```
-
-### a32 静态图行距
-
-可选的 CPU Inductor 测试需要本地 C++ 工具链。用真实的 K=16384 编译带残差的
-下投影，在测试内部启用自动填充，检查传给 GEMM 的激活和权重行距。
-
-```bash
-T2I_TEST_INDUCTOR=1 python3 -B -m unittest tests.test_k2t_a32 -v
-```
-
-### aw64 实卡往返
-
-在支持 FP8 GEMM 的设备上可额外检查真实尺寸的单层 Down。此项不加载模型。
-它按 ASYM 的 `_resident` 往返 5 次，交替使用两种 M，检查行距、行尾标记和 BF16 输出。
-
-```bash
-T2I_TEST_AW64=1 python3 -B -m unittest tests.test_k2t_aw64 -v
-```
-
-整模检查先把 [k2t.toml](../k2t.toml) 复制为 `conf/aw64.toml`，按
-[样例迁移说明](../docs/configuration.md) 启用 FP8、compact-gqa 和 aw64。
-在同一管线中连续运行多个 VAE 用例，
-可以覆盖采样、卸载、解码和再次驻留。下方的分批验收值针对 16 GiB 的测试环境。
-
-```bash
-python3 -B -m tests.longrun.vae --k2t conf/aw64.toml --cases V1 V3 --rounds 3
-```
-
-## 实卡长测
-
-Gentoo 和 WSL2 使用相同命令。先进入各自的 ROCm 环境。长测固定使用 ASYM。
-默认沿用模板中的编译设置，`--compile` 覆盖档位，`--compile-scope` 仅覆盖 K2T 的编译范围。
-切换长测采用模板中的 VAE 选项，VAE 长测则使用各用例固定的解码选项。
-加 `--dry-run` 可只预览计划，加 `--compile none` 可做不编译的对照。
-
-默认读取根目录的 `k2t.toml` 和 `zit.toml`，可用 `--k2t` 和切换测试的 `--zit` 另选模板。
-沿用权重、步数、LoRA 和 `[model.k2t]` 配置，只取第一条展开后的提示词。每例从首个 seed 开始连续编号，缺省从 42 开始。
-每次在 `outputs/` 下新建独立目录，可用 `--outdir` 更换父目录。脚本不写回模板，不使用模板的输出目录和前缀。
-
-每例检查 PNG 文件清单、可读性、尺寸、归档的推理配置、实际运行参数和种子。查看 `engine.log` 和逐行写入的
-`results.jsonl`。日志和归档可能包含本地路径及提示词。异常会以非零状态退出，已写入的记录和图片保留。
-
-### W9 · K2T VAE
-
-```bash
-python -B -m tests.longrun.vae
-python -B -m tests.longrun.vae --cases V1 V3 --rounds 3
-```
-
-每轮完整执行 28 张。复用同一条 K2T 管线，每例重新采样并按实际可用显存选择解码批量。
-以下目标基于 16 GiB gfx1201 和 ROCm 的 BF16 VAE。
-
-| 用例 | 分辨率 | 张数 | 模式 | 目标批次 |
-| --- | --- | ---: | --- | --- |
-| V1 | 768×1024 | 4 | 整图 | 3+1 |
-| V2 | 768×1024 | 6 | 整图 | 3+3 |
-| V3 | 1024×1024 | 3 | 整图 | 2+1 |
-| V4 | 1024×1024 | 4 | 整图 | 2+2 |
-| V5 | 1024×1024 | 8 | 分片 | 8 |
-| V6 | 1024×1024 | 3 | 整图，关闭并行 | 1+1+1 |
-
-`decode` 记录的峰值和分配器计数仅覆盖 VAE 就位后至解码保存结束的区间。
-`attempts` 含失败的解码尝试，`batches` 只含成功的批次。按以下规则汇总退出码。
-
-- `0 PASS` 全部达到目标，没有分配器重试、OOM 或解码重试。
-- `3 LIMITED` 没有失败，但可用预算不足，至少一例按预算选择了更小批量。需空出显存后复验。
-- `1 FAIL` 批次异常、重试或 OOM。即使缩批后保存成功，也会报告这次回归。
-
-以下命令自动测试中断恢复，无需按键。V1 在首张正式采样的第一步调度后触发，
-V3 在首批 VAE 解码内部触发。每轮每例仅发送一次 SIGINT，在同一进程关闭并重新加载管线，
-使用独立的 `-retry` 子目录重跑。操作人员按 Ctrl-C 会取消测试。
-检查 `inject`、`interrupted.target_hit`、`closed`、`reloaded` 和重跑 `decode`。
-缺少中断时列入 `summary.interrupt_missed`，退出码 1。首批预算受限仍按 LIMITED 记录。
-
-```bash
-python -B -m tests.longrun.vae --cases V1 V3 --retry-interrupt
-```
-
-仅补 V3 并保留会话记录可用 `python -B run_test.py --tests interrupt --cases V3`。归档步骤见 [运行器说明](../run_test.md)。
-
-### W10 · ZIT 与 K2T 切换
-
-```bash
-python -B -m tests.longrun.switch
-python -B -m tests.longrun.switch --rounds 10 --max-rss-growth-mib 512
-```
-
-一个进程、一个 `PipelineSession`。每轮依次运行 ZIT 和 K2T，各按模板分辨率生成一张，默认五轮。
-由会话自动切换，最后显式关闭。每轮应有两条 `run` 和两条 `close`，可按 `case` 关联。
-
-- `run` 包含切换、加载、预热、推理及保存的总耗时，以及区间显存峰值和分配器计数。
-- `close` 在旧管线回收后、下一条管线加载前记录主进程 RSS 和分配器占用、预留量。
-  `live_dit_bytes` 是弱引用仍存活的 DiT 参数字节数，不能与 RSS 相加。
-- 第一轮含首次加载和编译。从第二轮开始，各模型独立记录回收后的 RSS 基线。
-  默认只报告 RSS 变化。可按机器实测指定增长上限，示例的 512 MiB 仅作演示，至少运行三轮才可设置。
-- 旧 DiT 参数仍存活、RSS 超出指定上限或回收次数不符时退出码为 1。否则为 0。
-  单独查看显存和 RSS 趋势，主进程 RSS 不含编译子进程。
+历史专项仍可单选。W9 在 16 GiB gfx1201 的 BF16 参考批次依次为 768×1024 四张 3+1、六张 3+3，1024² 三张 2+1、四张 2+2，分片八张 8，串行三张 1+1+1。W10 默认做五轮模型切换。旧 `interrupt` 用上述四张和三张负载核对中断与重跑。新 `recover` 验证交互恢复，无法替代原尺寸的容量结论。

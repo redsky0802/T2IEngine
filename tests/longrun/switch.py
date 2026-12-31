@@ -14,8 +14,9 @@ from tests.engine import (
     PipelineSession,
     ZitPipeline,
 )
+from tests.events import record
 from tests.longrun import common
-from tests.longrun.common import MIB, record
+from tests.longrun.common import MIB
 
 
 class SwitchSession(PipelineSession):

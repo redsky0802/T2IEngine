@@ -1,7 +1,6 @@
 """实卡长测共用的配置、输出隔离和验收。"""
 
 import argparse
-import json
 import logging
 import os
 import platform
@@ -25,6 +24,7 @@ from tests.engine import (
     lock_glibc_allocator,
     verify_loras,
 )
+from tests.events import record
 
 MIB = 1024**2
 ROOT = Path(__file__).resolve().parents[2]
@@ -92,13 +92,6 @@ def verify(cfg: PipelineConfig) -> None:
     for key in ("model", "runtime", "generation", "prompts", "loras"):
         if saved.get(key) != expected_cfg.get(key):
             raise ValueError(f"归档 [{key}] 与用例不一致")
-
-
-def record(root: Path, event: str, **fields: object) -> None:
-    line = json.dumps({"event": event, **fields}, ensure_ascii=False)
-    with (root / "results.jsonl").open("a", encoding="utf-8") as stream:
-        print(line, file=stream)
-    print(line, flush=True)
 
 
 def start(suite: str, args: argparse.Namespace, **details: object) -> Path:
