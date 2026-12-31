@@ -20,18 +20,23 @@ _last_allocator_counts: dict[int, tuple[int, int]] = {}
 
 
 def lock_glibc_allocator() -> None:
-    """在初始化阶段锁死 glibc ptmalloc 的动态阈值，强制 >128KB 的张量直接走 mmap/munmap"""
+    """启动时尝试固定 glibc 的回收和 mmap 阈值，并限制 arena 数量。"""
     try:
-        libc = ctypes.CDLL("libc.so.6")
-        M_TRIM_THRESHOLD = -1
-        M_MMAP_THRESHOLD = -3
-        M_ARENA_MAX = -8
+        mallopt = ctypes.CDLL("libc.so.6").mallopt
+    except (OSError, AttributeError) as exc:
+        logger.debug("无法使用 glibc mallopt，跳过分配器设置: %s", exc)
+        return
 
-        libc.mallopt(M_TRIM_THRESHOLD, 131072)  # 128 KB
-        libc.mallopt(M_MMAP_THRESHOLD, 131072)  # 128 KB (禁止动态上调阈值)
-        libc.mallopt(M_ARENA_MAX, 2)            # 限制多线程 Arena 数量
-    except Exception:
-        pass
+    M_TRIM_THRESHOLD = -1
+    M_MMAP_THRESHOLD = -3
+    M_ARENA_MAX = -8
+    for option, value in (
+        (M_TRIM_THRESHOLD, 131072),  # 128 KiB
+        (M_MMAP_THRESHOLD, 131072),  # 禁止动态上调阈值
+        (M_ARENA_MAX, 2),
+    ):
+        if not mallopt(option, value):
+            logger.debug("glibc mallopt(%d, %d) 设置失败", option, value)
 
 
 def vacuum_memory() -> None:

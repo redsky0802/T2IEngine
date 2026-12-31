@@ -1,6 +1,6 @@
+import logging
 import os
 import sys
-import logging
 from typing import ClassVar, TextIO
 
 # ==========================================
@@ -31,7 +31,7 @@ class ANSIFormatter(logging.Formatter):
         level_name: str = (
             f"[{record.levelname}] "
             if record.levelno != logging.DEBUG
-            else f"  -->  "
+            else "  -->  "
         )
         record.msg = f"{color}{level_name}{record.msg}{reset}"
         return super().format(record)

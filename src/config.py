@@ -374,14 +374,14 @@ class PipelineConfig:
         gen_data = data.get("generation", {})
         model_data = data.get("model", {})
         if not isinstance(model_data, dict) or not isinstance(gen_data, dict):
-            raise ValueError("[model] 和 [generation] 必须为表")
+            raise TypeError("[model] 和 [generation] 必须为表")
 
         if "model_type" not in model_data:
             raise ValueError("请在 [model] 显式指定 model_type 为 zit 或 k2t")
         model_type = ModelType(str(model_data["model_type"]).lower())
         model_id = model_data.get("model_id", "")
         if not isinstance(model_id, str):
-            raise ValueError("model.model_id 必须为字符串")
+            raise TypeError("model.model_id 必须为字符串")
         fp8_gemm, precompute_text, k2t = _parse_k2t(model_data, model_type)
 
         outdir_val: Any = gen_data.get("outdir")
@@ -490,7 +490,7 @@ class PipelineConfig:
             h = input().strip()
             self.height = int(h) if h else self.height
 
-            prompt = list(self.prompts.values())[0] if self.prompts else ""
+            prompt = next(iter(self.prompts.values()), "")
             if prompt:
                 print(f"当前提示词: {prompt[:50]}...")
                 print("输入提示词 (直接回车复用):")

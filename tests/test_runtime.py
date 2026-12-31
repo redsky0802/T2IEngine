@@ -23,6 +23,7 @@ from tests.engine import (
     RuntimeOverrides,
     VaeDecodeOptions,
     load_config,
+    lock_glibc_allocator,
     main,
     vram,
 )
@@ -80,6 +81,44 @@ class RuntimeTests(ConfigCase):
                 main()
             self.assertEqual(exit_code.exception.code, 1)
             create.assert_not_called()
+
+    def test_config_field_types(self) -> None:
+        path = self.cfg.outdir / "bad-type.toml"
+        for text in (
+            'model = "zit"',
+            'generation = 1\n[model]\nmodel_type = "zit"\nmodel_id = "local"',
+            '[model]\nmodel_type = "zit"\nmodel_id = 123',
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(TypeError):
+                    PipelineConfig.from_toml_dict(tomllib.loads(text))
+                path.write_text(text, encoding="utf-8")
+                with self.assertLogs("config", "ERROR"):
+                    _, ok = load_config(str(path))
+                self.assertFalse(ok)
+
+    def test_prompt_reuse_and_empty_input(self) -> None:
+        with patch("builtins.input", return_value=""):
+            self.assertTrue(self.cfg.prompt_generation_params())
+            self.assertEqual(self.cfg.prompts, {"manual": "one"})
+            self.cfg.prompts.clear()
+            with self.assertLogs("config", "WARNING"):
+                self.assertFalse(self.cfg.prompt_generation_params())
+
+    def test_unavailable_glibc_allocator(self) -> None:
+        with patch("utils.ctypes.CDLL", side_effect=OSError), self.assertLogs("utils", "DEBUG"):
+            lock_glibc_allocator()
+        with patch("utils.ctypes.CDLL", return_value=object()), self.assertLogs("utils", "DEBUG"):
+            lock_glibc_allocator()
+
+    def test_glibc_allocator_options(self) -> None:
+        with patch("utils.ctypes.CDLL") as cdll, self.assertLogs("utils", "DEBUG") as logs:
+            mallopt = cdll.return_value.mallopt
+            mallopt.side_effect = [1, 0, 1]
+            lock_glibc_allocator()
+        self.assertEqual(mallopt.call_args_list, [call(-1, 131072), call(-3, 131072), call(-8, 2)])
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("mallopt(-3, 131072)", logs.output[0])
 
     def test_runtime_schema(self) -> None:
         minimal = {"model": {"model_type": "zit", "model_id": "local"}}
