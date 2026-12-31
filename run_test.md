@@ -78,7 +78,7 @@ python -B run_test.py --tests interrupt --cases V1 V3 --platform gentoo
 - 恢复测试无需手动卡时机。用户按 Ctrl-C 取消整批时返回 130，仅保存本地。其他失败和受限记录仍按指定选项归档，保留原始 `review=PENDING`。
 - 默认只保存。可用 `--commit` 提交本地私有 archive 当前分支。要求工作树干净、已配置 Git 身份、有容纳临时副本和结果的空间。两仓库默认同级，可用 `--archive` 指定目录。执行前 `git -C ../T2IEngine-archive pull --ff-only`。
 - `--commit --push` 额外要求 archive 位于 master，origin 指向指定的私有仓库，提交前与远端同步。运行器校验清单和暂存范围，执行仓库校验后提交并回读远端。推送失败时若本地已有提交，检查本地与远端差异，避免重复导入。
-- 归档位于 `results/test/0008/<平台>/`，批次元数据在同层 `sessions/<批次>/`。本机配置原文和权重不打包。日志、图片、TOML 和本机路径按私有资料管理。
+- 归档位于新版 `9902-results/test/0008/<平台>/` 或旧版 `results/test/0008/<平台>/`，批次元数据在同层 `sessions/<批次>/`。本机配置原文和权重不打包。日志、图片、TOML 和本机路径按私有资料管理。
 
 ```bash
 # 替换为实际目录。封存后补交，不继续运行
@@ -88,3 +88,23 @@ python -B run_test.py --collect outputs/longrun-accept-xxxxxxxx --exits '?' --pl
 ```
 
 导入用 `--engine-sha` 指明实测版本，未知留空，用 `--note` 补充现场信息。实测与采集环境分开记录。旧批次请保留原编号并使用对应版本的运行器处理。
+
+## test/0009 归档布局适配
+
+本次只更新运行器。测试内容、`outputs/test-0008-*`、旧批次校验和退出码保持不变。请在使用新版 archive 的 `--commit` 前先应用本补丁。旧运行器无法提交到编号布局，已封存的 0008 批次可直接续交。
+
+| 布局 | 识别 | 验证程序 |
+| --- | --- | --- |
+| 旧版 | 无布局清单，保留 `patches/test/README.md` | `tools/verify.py` |
+| 编号版 | 根目录 `archive-layout.json` 版本 2，使用 `9901-patches/test/README.md` | `9907-tools/verify.py` |
+
+运行器只接受预定的两套路径。缺少清单的编号版、未知版本、混合目录和归档路径中的软链接都会中止提交。先检查仓库分支和本地未跟踪文件，避免手工创建旧目录或用软链接绕过检查。无需改写批次内的旧路径或重新生成 `files.json`。
+
+在引擎根目录用 `python -B run_test.py --tests quick --plan` 查看当前布局。续交使用原批次的实测平台。以下命令将路径替换为本机保留的完整批次，仅对未归档的结果执行。
+
+```bash
+python -B run_test.py --resume outputs/test-0008-实际批次名 --plan
+python -B run_test.py --resume outputs/test-0008-实际批次名 --commit
+```
+
+需要自动推送时，在提交命令上追加 `--push`。已在本地成功提交但推送失败时，先检查 archive 的提交历史，再从原分支推送已有提交。

@@ -26,7 +26,9 @@ from tests.acceptance.resources import inventory
 
 # This identifies the test suite. The collector can be installed after the run.
 SERIES = "0008"
-BASE = Path("results/test") / SERIES
+LAYOUT_FILE = "archive-layout.json"
+ROOTS = ("patches", "results", "catalog", "handoff", "provenance", "payload", "tools")
+NUMBERED = {name: f"{i}-{name}" for i, name in enumerate(ROOTS, 9901)}
 PYTHON = [sys.executable, "-B", "-u"]
 RUN_NAME = re.compile(r"longrun-(vae|switch|accept|preflight)-[a-zA-Z0-9_-]+")
 BATCH_NAME = re.compile(rf"test-{SERIES}-[a-zA-Z0-9_-]+")
@@ -54,6 +56,37 @@ def require(ok: bool, why: str) -> None:
 def git(root: Path, *args: str) -> str:
     proc = sp.run(["git", "-C", str(root), *args], stdout=sp.PIPE, text=True, check=True)
     return proc.stdout.rstrip("\n")
+
+
+class ArchiveLayout(NamedTuple):
+    base: Path
+    verify: Path
+
+
+def archive_layout(repo: Path) -> ArchiveLayout:
+    """只识别两套约定路径。清单用于确认版本，不把任意配置当作可执行路径。"""
+    marker = repo / LAYOUT_FILE
+    require(not marker.is_symlink(), "布局清单不能是软链接")
+    legacy = {name: name for name in ROOTS}
+    if marker.exists():
+        require(marker.is_file(), "布局清单必须是普通文件")
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        require(data == {"version": 2, "roots": NUMBERED}, "不支持的 archive 布局")
+        roots, other = NUMBERED, legacy
+    else:
+        roots, other = legacy, NUMBERED
+    for name in other.values():
+        path = repo / name
+        require(not path.exists() and not path.is_symlink(), f"archive 布局混用或清单缺失 {name}")
+    base = Path(roots["results"]) / "test" / SERIES
+    verify = Path(roots["tools"]) / "verify.py"
+    index = Path(roots["patches"]) / "test/README.md"
+    for item in (index, verify, Path("SHA256SUMS"), base, base / "RUNS.txt"):
+        path = repo / item
+        require(path.resolve() == path, f"拒绝归档路径中的软链接 {item}")
+    require(all((repo / f).is_file() for f in (index, verify, "SHA256SUMS")),
+            "请选择完整的 T2IEngine-archive 仓库根目录")
+    return ArchiveLayout(base, verify)
 
 
 def host() -> str:
@@ -467,11 +500,14 @@ def payload(batch: Path, report: REPORT, *, seal: bool = False) -> dict[str, str
 
 def stage(work: Path, batch: Path, report: REPORT) -> None:
     src = payload(batch, report)
-    platform_root = BASE / report["platform"]
+    base, verify = archive_layout(work)
+    platform_root = base / report["platform"]
     session = platform_root / "sessions" / batch.name
     original = set(git(work, "ls-files", "-z").strip("\0").split("\0"))
-    require("SHA256SUMS" in original and "tools/verify.py" in original, "archive 缺少校验文件")
-    for rel in (BASE, platform_root, session.parent):
+    require("SHA256SUMS" in original and str(verify) in original, "archive 缺少跟踪的校验文件")
+    if (work / LAYOUT_FILE).exists():
+        require(LAYOUT_FILE in original, "archive 布局清单未跟踪")
+    for rel in (base, platform_root, session.parent):
         require((work / rel).resolve() == work / rel, f"拒绝归档路径中的软链接 {rel}")
     (work / session).mkdir(parents=True)
     added: dict[str, str] = {}
@@ -484,12 +520,14 @@ def stage(work: Path, batch: Path, report: REPORT) -> None:
         require(sha(work / dst) == digest, f"复制后校验失败 {dst}")
         added[str(dst)] = digest
 
-    index = BASE / "RUNS.txt"
+    index = base / "RUNS.txt"
     if report["runs"]:
-        ids = {"/".join(Path(s).parts[3:5]) for s in original | set(added)
-               if s.startswith(str(BASE) + "/") and len(Path(s).parts) > 5
-               and RUN_NAME.fullmatch(Path(s).parts[4])}
-        require(not (work / index).is_symlink(), "索引不能是软链接")
+        ids: set[str] = set()
+        for path in original | set(added):
+            if path.startswith(f"{base}/"):
+                parts = Path(path).relative_to(base).parts
+                if len(parts) >= 3 and RUN_NAME.fullmatch(parts[1]):
+                    ids.add("/".join(parts[:2]))
         (work / index).write_text("".join(s + "\n" for s in sorted(ids)), encoding="utf-8")
         added[str(index)] = sha(work / index)
 
@@ -512,7 +550,7 @@ def stage(work: Path, batch: Path, report: REPORT) -> None:
     staged = set(git(work, "diff", "--cached", "--name-only", "-z").strip("\0").split("\0"))
     require(staged == set(added) | {"SHA256SUMS"}, "暂存范围不符，请检查忽略规则或重名文件")
     sp.run(["git", "diff", "--cached", "--check"], cwd=work, check=True)
-    sp.run([sys.executable, "-B", "tools/verify.py"], cwd=work, check=True)
+    sp.run([sys.executable, "-B", str(verify)], cwd=work, check=True)
     require(set(sums) == set(git(work, "ls-files", "-z").strip("\0").split("\0")) - {"SHA256SUMS"},
             "校验清单与跟踪路径不符")
 
@@ -529,8 +567,9 @@ def check_origin(repo: Path, head: str) -> None:
 
 
 def publish(repo: Path, batch: Path, report: REPORT, push: bool) -> None:
-    require(Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo and
-            (repo / "patches/test/README.md").is_file(), "请选择 T2IEngine-archive 仓库根目录")
+    require(Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo,
+            "请选择 T2IEngine-archive 仓库根目录")
+    archive_layout(repo)
     branch = git(repo, "branch", "--show-current")
     head = git(repo, "rev-parse", "HEAD")
     require(bool(branch) and not git(repo, "status", "--porcelain"), "archive 需要干净的本地分支")
@@ -687,7 +726,16 @@ def main() -> int:
         print("本机资源（仅检查入口文件）", inventory(Path.home()),
               "env.sh", (Path.home() / ".config/t2iengine/env.sh").is_file())
     if a.plan:
-        print(f"测试集 test/{SERIES}，本地 outputs/test-{SERIES}-*，归档 {BASE / a.platform}")
+        print(f"测试集 test/{SERIES}，本地 outputs/test-{SERIES}-*")
+        if a.archive.is_dir():
+            layout = archive_layout(a.archive)
+            platform_name = a.platform
+            if a.resume:
+                source = a.resume.expanduser() / "run.json"
+                platform_name = json.loads(source.read_text(encoding="utf-8"))["platform"]
+            print("归档", layout.base / platform_name, "校验", layout.verify)
+        else:
+            print("未找到 archive，提交时识别布局")
         if a.tests:
             for job in jobs(a, Path(f"outputs/test-{SERIES}-<batch>")):
                 print(job.name, describe(job))

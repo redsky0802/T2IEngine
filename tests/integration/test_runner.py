@@ -193,7 +193,7 @@ class RunnerTests(unittest.TestCase):
             publish.assert_not_called()
         (batch,) = (self.root / "outputs").iterdir()
         self.assertTrue(batch.name.startswith("test-0008-"))
-        self.assertEqual(runner.BASE, Path("results/test/0008"))
+        self.assertEqual(runner.SERIES, "0008")
         report = json.loads((batch / "run.json").read_text())
         self.assertIn("test/0008", runner.message(report))
         self.assertIn("files.json", runner.payload(batch, report))
