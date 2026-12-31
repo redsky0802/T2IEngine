@@ -117,6 +117,12 @@ class ObservedSession(PipelineSession):
             # 交互入口通常会记录后继续等待输入。批次必须能识别预算不足。
             raise Limited(str(exc)) from exc
         torch.cuda.synchronize()
+        if cfg.loras and isinstance(self._pipe, (K2TPipeline, ZitPipeline)):
+            mounted = self._pipe.pipe.get_list_adapters().get("transformer", [])
+            weights = [s.weight for s in cfg.loras if s.weight != 0.0]
+            record(self.root, "mounted", case=name, adapters=mounted, expected_weights=weights)
+            if mounted != [f"lora_{i}" for i in range(len(weights))]:
+                raise RuntimeError(f"{name} 挂载的 LoRA 与非零配置不符")
         new = old is not self._pipe
         self.loaded.append(new)
         stats = torch.cuda.memory_stats()

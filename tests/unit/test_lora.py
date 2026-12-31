@@ -85,13 +85,23 @@ class LoraTests(unittest.TestCase):
             patch("hashlib.file_digest", wraps=hashlib.file_digest) as digest,
         ):
             self.session.run(cfg, *self.args)
+            inject.assert_called_once_with(pipe, verify_loras((b,))[0], "lora_0")
+            archive = cfg.outdir / "zit.toml"
+            initial, ok = load_config(str(archive))
+            self.assertTrue(ok)
+            self.assertEqual(initial.loras, verify_loras((a, b)))
+            self.assertIsNone(a.sha256)
+            self.session.run(initial, *self.args)
+            self.assertEqual(load.call_count, 1)
+            cfg.loras = (a, replace(b, weight=0.5))
+            self.session.run(cfg, *self.args)
+            pipe.set_adapters.assert_called_with(["lora_0"], adapter_weights=[0.5])
             cfg.loras = (replace(a, weight=-0.5), b)
             self.session.run(cfg, *self.args)
             self.session.run(cfg, *self.args)
-            self.assertEqual((load.call_count, inject.call_count, digest.call_count), (1, 2, 2))
-            self.assertEqual(pipe.set_adapters.call_count, 2)
+            self.assertEqual((load.call_count, inject.call_count, digest.call_count), (2, 3, 2))
+            self.assertEqual(pipe.set_adapters.call_count, 3)
             self.assertEqual(pipe.set_adapters.call_args.kwargs["adapter_weights"], [-0.5, 1.0])
-            archive = cfg.outdir / "zit.toml"
             data = tomllib.loads(archive.read_text(encoding="utf-8"))
             self.assertEqual(data["generation"]["seeds"], [42])
             self.assertEqual(
@@ -109,13 +119,46 @@ class LoraTests(unittest.TestCase):
             self.a.write_bytes(b"other")
             with self.assertRaisesRegex(LoraError, "SHA-256"):
                 self.session.run(replay, *self.args)
-            self.assertEqual(load.call_count, 1)
+            with self.assertRaisesRegex(LoraError, "SHA-256"):
+                self.session.run(initial, *self.args)
+            self.assertEqual(load.call_count, 2)
             self.session.run(cfg, *self.args)
             self.assertEqual(digest.call_count, 3)
-            for order in ((b, a), (a,), (), (a, b)):
+            active_a = cfg.loras[0]
+            for order in ((b, active_a), (active_a,), (), (active_a, b)):
                 cfg.loras = order
                 self.session.run(cfg, *self.args)
-            self.assertEqual(load.call_count, 6)
+            self.assertEqual(load.call_count, 7)
+
+    def test_zero_weight_transitions(self) -> None:
+        a, b = LoraSpec(str(self.a)), LoraSpec(str(self.b))
+        zero = replace(b, weight=-0.0)
+        tiny = replace(a, weight=-1e-12)
+        cfg = PipelineConfig(model_id="local", outdir=self.root)
+        with (
+            patch.object(ZitPipeline, "_load_pipeline", side_effect=lambda _: MagicMock()) as load,
+            patch.object(ZitPipeline, "_run") as run,
+            patch("pipeline.check_vram", return_value=None),
+            patch("lora._load_one") as inject,
+            patch("pipeline.CompiledLoraScales") as scales,
+        ):
+            for specs, builds in (
+                ((zero,), 1), ((), 1), ((a,), 2), ((zero, a), 2), ((tiny, zero), 2),
+                ((a, b), 3), ((a, zero), 4), ((a,), 4), ((zero,), 5), ((), 5),
+            ):
+                with self.subTest(specs=specs):
+                    cfg.loras = specs
+                    self.session.run(cfg, OffloadStrategy.ASYM, CompileMode.DEFAULT)
+                    self.assertEqual(load.call_count, builds)
+                    self.assertEqual(run.call_args.args[0].loras, verify_loras(specs))
+            self.assertEqual(inject.call_count, 4)
+            self.assertEqual(scales.call_count, 3)
+            scales.return_value.update.assert_called_once_with([-1e-12])
+            with self.assertRaisesRegex(LoraError, "重复"):
+                self.session.run(replace(cfg, loras=(zero, b)), *self.args)
+            with self.assertRaisesRegex(LoraError, "无法读取"):
+                missing = replace(zero, path=str(self.root / "missing.safetensors"))
+                self.session.run(replace(cfg, loras=(missing,)), *self.args)
 
     def test_order_and_cleanup(self) -> None:
         cfg = PipelineConfig(model_id="local", loras=(LoraSpec(str(self.a)),), outdir=self.root)

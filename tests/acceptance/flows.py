@@ -263,14 +263,16 @@ def workflow(args: argparse.Namespace, root: Path) -> None:
         elif flow == "lora":
             a, b, *extra = synthetic(first, Path(temp))
             record(root, "adapters", source="synthetic", sha256=[s.sha256 for s in (a, b, *extra)])
+            zeros = tuple(replace(s, weight=0.0) for s in (a, b, *extra))
             for label, adapters, rebuild in [
                 ("one", (a,), True),
                 ("weight", (replace(a, weight=0.5),), False),
                 ("restore", (a,), False),
                 ("stack", (a, b, *extra), True),
-                ("zero", (a, *(replace(s, weight=0.0) for s in (b, *extra))), False),
-                ("remove", (a,), True),
-                ("base", (), True),
+                ("zero", (a, *zeros[1:]), True),
+                ("remove", (a,), False),
+                ("all-zero", zeros, True),
+                ("base", (), False),
             ]:
                 jobs.append(replace(first, outdir=root / label, loras=adapters))
                 expected.append(rebuild)
@@ -283,7 +285,7 @@ def workflow(args: argparse.Namespace, root: Path) -> None:
         interactive(root, jobs, session, backend=args.variant if flow == "attention" else "")
         require(session.loaded == expected, f"管线加载与复用异常 {session.loaded}")
         pictures = [verified(root, cfg) for cfg in jobs]
-        if flow in ("session", "lora"):
+        if flow == "session":
             require(pictures[0] == pictures[-1], "回切后没有恢复原图")
         if flow == "lora":
             signals = session.samples
@@ -293,10 +295,14 @@ def workflow(args: argparse.Namespace, root: Path) -> None:
                 and signals["stack"] != signals["zero"],
                 "合成 LoRA 未产生预期变化",
             )
-            require(
-                signals["one"] == signals["restore"] == signals["zero"] == signals["remove"],
-                "调权或移除后未恢复",
-            )
+            pixels = {cfg.outdir.name: pic for cfg, pic in zip(jobs, pictures, strict=True)}
+            for ref, cases in (
+                ("one", ("restore", "zero", "remove")),
+                ("first", ("all-zero", "base")),
+            ):
+                for case in cases:
+                    require(signals[ref] == signals[case], f"{case} 与 {ref} 的潜变量不同")
+                    require(pixels[ref] == pixels[case], f"{case} 与 {ref} 的 RGB 不同")
         if flow == "benchmark":
             rows = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
             for event in ("run", "sample"):

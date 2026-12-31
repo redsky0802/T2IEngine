@@ -35,6 +35,7 @@ from lora import (
     CompiledLoraScales,
     LoraError,
     LoraSpec,
+    active_loras,
     load_loras,
     lora_key,
     set_lora_weights,
@@ -302,14 +303,14 @@ class DiffusersPipeline(BasePipeline, Generic[PipeT, PromptT]):
             self.strategy, self.compile_mode, self.compile_scope, vae_options
         ).resolved(self.model_type, self._k2t)
         if cfg.loras != self._loras:
-            checked = verify_loras(cfg.loras)
-            if lora_key(checked) != lora_key(self._loras):
-                raise LoraError("LoRA 文件已变化，请重新初始化管线")
-            if checked != self._loras:
-                set_lora_weights(self.pipe, checked, self._lora_scales)
-                self._loras = checked
-            # 归档用实际摘要，不把未指定摘要的输入配置锁定到这次加载的文件。
-            cfg.loras = checked
+            # 归档保留完整清单和摘要。管线只跟踪实际挂载项，编号与注入顺序一致。
+            cfg.loras = verify_loras(cfg.loras)
+            active = active_loras(cfg.loras)
+            if lora_key(active) != lora_key(self._loras):
+                raise LoraError("挂载的 LoRA 已变化，请重新初始化管线")
+            if active != self._loras:
+                set_lora_weights(self.pipe, active, self._lora_scales)
+                self._loras = active
         if cfg.precompute_text and self.strategy in (OffloadStrategy.MODULE, OffloadStrategy.SEQ):
             # Accelerate 需要从完整的 DiT 入口触发卸载钩子。归档实际执行的路径。
             logger.info("%s 使用逐步文本融合", self.strategy.name)

@@ -27,7 +27,7 @@ from config import (
     prompt_runtime_env,
 )
 from logger import setup_pipeline_logger
-from lora import LoraError, lora_key, verify_loras
+from lora import LoraError, active_loras, lora_key, verify_loras
 from utils import lock_glibc_allocator
 from vram import VramPreflightError
 
@@ -99,7 +99,7 @@ class PipelineSession:
             runtime = replace(runtime, vae=vae_options)
         runtime = runtime.resolved(cfg.model_type, cfg.k2t)
         cfg.k2t.validate(cfg.fp8_gemm, cfg.precompute_text, runtime.offload)
-        loras = verify_loras(cfg.loras)
+        loras = active_loras(verify_loras(cfg.loras))
         key = PipelineKey(
             cfg.model_type, os.path.expanduser(cfg.model_id), runtime.offload, runtime.mode,
             runtime.scope, lora_key(loras), cfg.fp8_gemm, cfg.k2t,

@@ -162,8 +162,17 @@ class LoraModelTests(unittest.TestCase):
                 base = dit.text_fusion.projector
                 original = base.weight.clone()
                 expected = (base(x) + b.weight * delta.T).to(BF16)
-                load_loras(pipe, (a, b))
-                layer = dit.text_fusion.projector
+                # 先验证有效清单与紧凑编号，再单独测试固定双分支的底层调权。
+                active = load_loras(pipe, (a, b))
+                self.assertEqual([s.path for s in active], [b.path])
+                self.assertEqual(pipe.get_list_adapters(), {"transformer": ["lora_0"]})
+                self.assertTrue(torch.equal(dit.text_fusion.projector(x), expected))
+                self.assertTrue(torch.equal(base.weight, original))
+                pipe = load_k2t_pipeline(folder)
+                base = pipe.transformer.text_fusion.projector
+                load_loras(pipe, (replace(a, weight=1.0), b))
+                set_lora_weights(pipe, (a, b))
+                layer = pipe.transformer.text_fusion.projector
                 self.assertTrue(torch.equal(layer(x), expected))
                 self.check_compiled_weights(pipe, layer, x, a, b)
                 self.assertTrue(torch.equal(base.weight, original))

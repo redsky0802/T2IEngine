@@ -379,18 +379,49 @@ class K2TTextTests(unittest.TestCase):
                     self.assertTrue(torch.isfinite(a).all())
                     self.assertTrue(torch.equal(a, b))
 
+    @unittest.skipUnless(os.getenv("T2I_TEST_INDUCTOR") == "1", "需显式启用 CPU Inductor")
+    def test_inductor_zero_loras(self) -> None:
+        from tests.acceptance.fixtures import synthetic
+
+        self.cfg.seeds = [42]
+        self.cfg.steps = 2
+        a, b, c = synthetic(self.cfg, self.root / "loras")
+        q, projector = replace(b, weight=0.0), replace(c, weight=0.0)
+
+        def sample(*extras: LoraSpec) -> list[torch.Tensor]:
+            self.engine.init_pipeline(
+                str(self.scaled), OffloadStrategy.TEXT, CompileMode.DEFAULT, (a, *extras)
+            )
+            disable_progress(self.engine.pipe)
+            self.assertEqual(self.engine.pipe.get_list_adapters(), {"transformer": ["lora_0"]})
+            return self.samples(True)
+
+        with (
+            patch(
+                "pipeline.CompiledLoraScales",
+                new=lambda dit, specs, **kw: CompiledLoraScales(dit, specs, device="cpu"),
+            ),
+            torch._dynamo.config.patch(specialize_float=True),
+        ):
+            expected = sample()
+            for extras in ((q,), (projector,), (q, projector)):
+                for ref, got in zip(expected, sample(*extras), strict=True):
+                    self.assertTrue(torch.equal(ref.view(torch.uint8), got.view(torch.uint8)))
+
     def test_projector_update(self) -> None:
         from torch._dynamo.testing import CompileCounter
 
         path = self.root / "delta.safetensors"
         save_file({"diffusion_model.txtfusion.projector.diff": torch.randn(1, 12)}, path)
-        spec = LoraSpec(str(path), 0.0)
-        self.engine.init_pipeline(str(self.scaled), OffloadStrategy.TEXT, CompileMode.NONE, (spec,))
+        # 底层固定图调权仍覆盖 0 → 非零 → 0，先用非零权重挂载。
+        changed = LoraSpec(str(path), 0.75)
+        spec = replace(changed, weight=0.0)
+        self.engine.init_pipeline(str(self.scaled), OffloadStrategy.TEXT, CompileMode.NONE, (changed,))
         pipe = self.engine.pipe
         disable_progress(pipe)
         self.cfg.seeds = [42]
+        set_lora_weights(pipe, (spec,))
         a = self.samples(False)
-        changed = replace(spec, weight=0.75)
         set_lora_weights(pipe, (changed,))
         b = self.samples(False)
         self.assertFalse(torch.equal(a[0], b[0]))
@@ -404,7 +435,7 @@ class K2TTextTests(unittest.TestCase):
             torch._dynamo.config.patch(specialize_float=True),
         ):
             self.engine.init_pipeline(
-                str(self.scaled), OffloadStrategy.TEXT, CompileMode.DEFAULT, (spec,)
+                str(self.scaled), OffloadStrategy.TEXT, CompileMode.DEFAULT, (changed,)
             )
             disable_progress(self.engine.pipe)
             for adapter, expected in ((spec, a), (changed, b), (spec, a)):

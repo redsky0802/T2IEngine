@@ -105,6 +105,11 @@ def verify_loras(specs: tuple[LoraSpec, ...]) -> tuple[LoraSpec, ...]:
     return tuple(result)
 
 
+def active_loras(specs: tuple[LoraSpec, ...]) -> tuple[LoraSpec, ...]:
+    """只挂载非零项。保留乘零分支也可能改变编译器的融合与舍入。"""
+    return tuple(spec for spec in specs if spec.weight != 0.0)
+
+
 def lora_key(specs: tuple[LoraSpec, ...]) -> tuple[tuple[str, str | None], ...]:
     return tuple((spec.path, spec.sha256) for spec in specs)
 
@@ -301,12 +306,12 @@ def set_lora_weights(
 
 
 def load_loras(pipe: Any, specs: tuple[LoraSpec, ...]) -> tuple[LoraSpec, ...]:
-    checked = verify_loras(specs)
-    for i, spec in enumerate(checked):
+    active = active_loras(verify_loras(specs))
+    for i, spec in enumerate(active):
         try:
             _load_one(pipe, spec, f"lora_{i}")
         except Exception as exc:
             raise LoraError(f"加载 LoRA {spec.path} 失败，{exc}") from exc
-    if checked:
-        set_lora_weights(pipe, checked)
-    return checked
+    if active:
+        set_lora_weights(pipe, active)
+    return active
